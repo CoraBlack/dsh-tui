@@ -1,0 +1,523 @@
+//! Session fold — a pure function of the durable event stream that produces
+//! the renderable conversation state.
+//!
+//! Rules (mirroring the harness session-log semantics):
+//! - Only durable facts (`session.event`) are consumed; nothing model-visible
+//!   is invented here. What the UI draws can be reconstructed from the log.
+//! - `assistant/chunk` events accumulate into a live preview; the committed
+//!   `assistant/message` event is the durable commit point and replaces it.
+//! - An unrecognized event kind without `ignorable: true` refuses
+//!   reconstruction (`reconstruction_ok() == false`); an unrecognized
+//!   `ignorable` event is skipped.
+//! - Malformed payloads on a KNOWN kind never panic: the first one is
+//!   recorded as `protocol_error` and the event is skipped.
+
+use std::collections::{HashMap, VecDeque};
+
+use dsh_wire::types::{
+    AssistantChunkEventData, AssistantMessageEventData, ContentBlock, MessageLite, SessionEvent,
+    SessionStatus, StepEventData, StreamChunk, ToolCallEventData, ToolResultEventData,
+    TurnEndEventData, TurnStartEventData, UserMessageEventData,
+};
+
+/// Bounded raw-event window kept for replay and debugging.
+pub const EVENT_WINDOW_MAX: usize = 10_000;
+
+/// One committed message on the model-visible surface, as rendered.
+#[derive(Debug, Clone)]
+pub struct MessageView {
+    /// Stable message id from the wire.
+    pub id: String,
+    /// `user` | `assistant` | `tool`.
+    pub role: String,
+    /// Concatenated `text` blocks.
+    pub text: String,
+    /// Concatenated `reasoning` blocks.
+    pub reasoning: String,
+    /// Raw blocks (tool calls, images, …) for rich rendering.
+    pub blocks: Vec<ContentBlock>,
+    /// Seq of the event that committed this message.
+    pub seq: u64,
+}
+
+/// One tool invocation paired with its result.
+#[derive(Debug, Clone)]
+pub struct ToolCallView {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+    pub turn: u64,
+    pub step: u64,
+    /// Attached when the matching `tool/result` arrives.
+    pub result_text: Option<String>,
+    /// Internal failure identity, when the tool reported one.
+    pub result_error: Option<(String, String)>,
+}
+
+/// Live streaming preview accumulated from `assistant/chunk` events.
+#[derive(Debug, Clone, Default)]
+pub struct StreamingState {
+    pub turn: u64,
+    pub step: u64,
+    pub text: String,
+    pub reasoning: String,
+    /// In-flight tool calls keyed by call id (delta accumulation).
+    pub tool_calls: HashMap<String, ToolCallView>,
+}
+
+impl StreamingState {
+    /// Applies one chunk to the preview; unknown chunk kinds are ignored.
+    fn apply_chunk(&mut self, chunk: &StreamChunk) {
+        match chunk {
+            StreamChunk::TextDelta { text, .. } => self.text.push_str(text),
+            StreamChunk::ReasoningDelta { text, .. } => self.reasoning.push_str(text),
+            StreamChunk::ToolCallDelta {
+                id,
+                name,
+                arguments_delta,
+                ..
+            } => {
+                let entry = self
+                    .tool_calls
+                    .entry(id.clone())
+                    .or_insert_with(|| ToolCallView {
+                        call_id: id.clone(),
+                        name: name.clone().unwrap_or_else(|| "tool".to_string()),
+                        arguments: String::new(),
+                        turn: self.turn,
+                        step: self.step,
+                        result_text: None,
+                        result_error: None,
+                    });
+                if let Some(name) = name {
+                    entry.name = name.clone();
+                }
+                entry.arguments.push_str(arguments_delta);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The renderable state of one session, folded from its event stream.
+#[derive(Debug, Clone)]
+pub struct SessionState {
+    pub session_id: String,
+    /// Committed messages in surface order.
+    pub messages: Vec<MessageView>,
+    /// Tool calls by call id, including streaming ones.
+    pub tool_calls: HashMap<String, ToolCallView>,
+    /// Live preview from `assistant/chunk`; cleared by the commit point.
+    pub streaming: Option<StreamingState>,
+    /// Whole-agent lifecycle state (from `session.status` notifications).
+    pub status: SessionStatus,
+    /// Current turn and step counters, when inside one.
+    pub turn: Option<u64>,
+    pub step: Option<u64>,
+    /// Terminal reason of the last `turn/end`.
+    pub last_turn_end_reason: Option<String>,
+    /// Effective approval policy, when an `approval/policy` event was seen.
+    pub approval_policy: Option<String>,
+    /// Latest `todo/write` payload (raw).
+    pub todos: Option<serde_json::Value>,
+    /// Latest `request/header` payload (raw).
+    pub last_request_header: Option<serde_json::Value>,
+    /// First malformed known-event payload, if any.
+    pub protocol_error: Option<String>,
+    /// Bounded raw-event window, oldest first.
+    pub event_window: VecDeque<SessionEvent>,
+    /// An unrecognized required event was seen — the log cannot be safely
+    /// reconstructed (`reconstruction_ok()` is false).
+    saw_unknown_required: bool,
+}
+
+impl SessionState {
+    pub fn new(session_id: String) -> Self {
+        SessionState {
+            session_id,
+            messages: Vec::new(),
+            tool_calls: HashMap::new(),
+            streaming: None,
+            status: SessionStatus::Idle,
+            turn: None,
+            step: None,
+            last_turn_end_reason: None,
+            approval_policy: None,
+            todos: None,
+            last_request_header: None,
+            protocol_error: None,
+            event_window: VecDeque::new(),
+            saw_unknown_required: false,
+        }
+    }
+
+    /// Whether the folded log is complete: false when an unrecognized
+    /// required event was encountered.
+    pub fn reconstruction_ok(&self) -> bool {
+        !self.saw_unknown_required
+    }
+
+    /// Folds one durable event into the state. Total: never panics.
+    pub fn apply(&mut self, event: &SessionEvent) {
+        self.retain_window(event);
+        match event.kind.as_str() {
+            "turn/start" => self.apply_turn_start(event),
+            "turn/end" => self.apply_turn_end(event),
+            "step/start" | "step/end" => self.apply_step(event),
+            "user/message" => self.apply_user_message(event),
+            "assistant/chunk" => self.apply_chunk(event),
+            "assistant/message" => self.apply_assistant_message(event),
+            "tool/call" => self.apply_tool_call(event),
+            "tool/result" => self.apply_tool_result(event),
+            "todo/write" => self.apply_todo(event),
+            "request/header" => self.apply_request_header(event),
+            "request/context" => { /* log-only route metadata; not rendered */ }
+            "approval/policy" => self.apply_approval_policy(event),
+            other => self.apply_unknown(event, other),
+        }
+    }
+
+    fn retain_window(&mut self, event: &SessionEvent) {
+        self.event_window.push_back(event.clone());
+        while self.event_window.len() > EVENT_WINDOW_MAX {
+            self.event_window.pop_front();
+        }
+    }
+
+    fn apply_turn_start(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<TurnStartEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        self.turn = Some(data.turn);
+        self.step = None;
+    }
+
+    fn apply_turn_end(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<TurnEndEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        self.last_turn_end_reason = Some(data.reason);
+        self.turn = None;
+        self.step = None;
+        self.streaming = None;
+    }
+
+    fn apply_step(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<StepEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        self.turn = Some(data.turn);
+        self.step = Some(data.step);
+    }
+
+    fn apply_user_message(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<UserMessageEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        let view = message_view(event.seq, &data.message);
+        self.messages.push(view);
+    }
+
+    fn apply_chunk(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<AssistantChunkEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        let stream = self.streaming.get_or_insert_with(|| StreamingState {
+            turn: data.turn,
+            step: data.step,
+            ..StreamingState::default()
+        });
+        stream.apply_chunk(&data.chunk);
+    }
+
+    fn apply_assistant_message(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<AssistantMessageEventData>(event.data.clone())
+        else {
+            self.record_protocol_error(event);
+            return;
+        };
+        let view = message_view(event.seq, &data.message);
+        self.messages.push(view);
+        // The committed message is the durable commit point; the live preview
+        // of the same step is superseded.
+        self.streaming = None;
+    }
+
+    fn apply_tool_call(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<ToolCallEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        self.tool_calls.insert(
+            data.call_id.clone(),
+            ToolCallView {
+                call_id: data.call_id,
+                name: data.name,
+                arguments: data.arguments,
+                turn: data.turn,
+                step: data.step,
+                result_text: None,
+                result_error: None,
+            },
+        );
+    }
+
+    fn apply_tool_result(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<ToolResultEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        let result_text = data.message.text();
+        let error = data.error.map(|e| (e.name, e.code));
+        if let Some(call) = self.tool_calls.get_mut(&data.message.id) {
+            call.result_text = Some(result_text);
+            call.result_error = error;
+        }
+    }
+
+    fn apply_todo(&mut self, event: &SessionEvent) {
+        self.todos = Some(event.data.clone());
+    }
+
+    fn apply_request_header(&mut self, event: &SessionEvent) {
+        self.last_request_header = Some(event.data.clone());
+    }
+
+    fn apply_approval_policy(&mut self, event: &SessionEvent) {
+        // The merged `approval/policy` payload is either the policy string
+        // itself or an object carrying it under `policy`; parse tolerantly.
+        let policy = event.data.as_str().map(str::to_string).or_else(|| {
+            event
+                .data
+                .get("policy")
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+        });
+        if let Some(policy) = policy {
+            self.approval_policy = Some(policy);
+        } else {
+            self.record_protocol_error(event);
+        }
+    }
+
+    fn apply_unknown(&mut self, event: &SessionEvent, kind: &str) {
+        if event.ignorable == Some(true) {
+            // Purely informational; skipping cannot affect reconstruction.
+            return;
+        }
+        self.saw_unknown_required = true;
+        tracing::warn!(kind, seq = event.seq, "unrecognized required session event");
+    }
+
+    fn record_protocol_error(&mut self, event: &SessionEvent) {
+        if self.protocol_error.is_none() {
+            self.protocol_error = Some(format!(
+                "malformed {} event at seq {}",
+                event.kind, event.seq
+            ));
+        }
+    }
+}
+
+/// Builds the renderable view of one committed message.
+fn message_view(seq: u64, message: &MessageLite) -> MessageView {
+    let mut reasoning = String::new();
+    for block in &message.content {
+        if let ContentBlock::Reasoning { text: r } = block {
+            reasoning.push_str(r);
+        }
+    }
+    MessageView {
+        id: message.id.clone(),
+        role: message.role.clone(),
+        // Visible text includes nested tool-result content (MessageLite::text).
+        text: message.text(),
+        reasoning,
+        blocks: message.content.clone(),
+        seq,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(kind: &str, seq: u64, data: serde_json::Value) -> SessionEvent {
+        serde_json::from_value(json!({
+            "type": kind, "seq": seq, "time": seq, "data": data
+        }))
+        .unwrap()
+    }
+
+    fn turn_start(seq: u64) -> SessionEvent {
+        event("turn/start", seq, json!({"turn": 1}))
+    }
+
+    fn user_message(seq: u64, id: &str, text: &str) -> SessionEvent {
+        event(
+            "user/message",
+            seq,
+            json!({"message": {
+                "id": id, "role": "user",
+                "content": [{"type": "text", "text": text}],
+                "source": {"kind": "user"}
+            }}),
+        )
+    }
+
+    fn text_delta(seq: u64, text: &str) -> SessionEvent {
+        event(
+            "assistant/chunk",
+            seq,
+            json!({"turn": 1, "step": 1, "chunk": {"type": "text-delta", "index": 0, "text": text}}),
+        )
+    }
+
+    fn reasoning_delta(seq: u64, text: &str) -> SessionEvent {
+        event(
+            "assistant/chunk",
+            seq,
+            json!({"turn": 1, "step": 1, "chunk": {"type": "reasoning-delta", "index": 0, "text": text}}),
+        )
+    }
+
+    fn assistant_message(seq: u64, id: &str, text: &str, reasoning: &str) -> SessionEvent {
+        let mut content = Vec::new();
+        if !reasoning.is_empty() {
+            content.push(json!({"type": "reasoning", "text": reasoning}));
+        }
+        content.push(json!({"type": "text", "text": text}));
+        event(
+            "assistant/message",
+            seq,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": id, "role": "assistant",
+                "content": content,
+                "source": {"kind": "model", "provider": "p", "model": "m"}
+            }}),
+        )
+    }
+
+    fn turn_end(seq: u64, reason: &str) -> SessionEvent {
+        event("turn/end", seq, json!({"turn": 1, "reason": reason}))
+    }
+
+    fn full_turn() -> Vec<SessionEvent> {
+        vec![
+            turn_start(0),
+            user_message(1, "u1", "ping"),
+            text_delta(2, "hel"),
+            text_delta(3, "lo"),
+            reasoning_delta(4, "thinking…"),
+            assistant_message(5, "a1", "hello", "thinking…"),
+            turn_end(6, "success"),
+        ]
+    }
+
+    #[test]
+    fn folds_a_complete_turn() {
+        let mut state = SessionState::new("s1".into());
+        for e in full_turn() {
+            state.apply(&e);
+        }
+        assert!(state.reconstruction_ok());
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].role, "user");
+        assert_eq!(state.messages[0].text, "ping");
+        assert_eq!(state.messages[1].role, "assistant");
+        assert_eq!(state.messages[1].text, "hello");
+        assert_eq!(state.messages[1].reasoning, "thinking…");
+        assert_eq!(state.last_turn_end_reason.as_deref(), Some("success"));
+        assert_eq!(state.turn, None);
+        assert!(state.streaming.is_none());
+    }
+
+    #[test]
+    fn chunks_accumulate_into_live_preview_and_commit_supersedes() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&turn_start(0));
+        state.apply(&text_delta(1, "hel"));
+        state.apply(&reasoning_delta(2, "think"));
+        let stream = state.streaming.as_ref().expect("streaming preview");
+        assert_eq!(stream.text, "hel");
+        assert_eq!(stream.reasoning, "think");
+        state.apply(&assistant_message(3, "a1", "hello", "think"));
+        assert!(state.streaming.is_none(), "commit point clears the preview");
+        assert_eq!(state.messages.last().unwrap().text, "hello");
+    }
+
+    #[test]
+    fn tool_call_and_result_are_correlated() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "tool/call",
+            0,
+            json!({"turn": 1, "step": 1, "callId": "c1", "name": "bash", "arguments": "{\"cmd\":\"ls\"}"}),
+        ));
+        state.apply(&event(
+            "tool/result",
+            1,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "c1", "role": "user",
+                "content": [{"type": "tool-result", "toolCallId": "c1", "content": [{"type": "text", "text": "src"}], "isError": false}],
+                "source": {"kind": "tool", "callId": "c1"}
+            }, "error": {"name": "E", "code": "X"}}),
+        ));
+        let call = state.tool_calls.get("c1").expect("tool call recorded");
+        assert_eq!(call.name, "bash");
+        assert_eq!(call.result_text.as_deref(), Some("src"));
+        assert_eq!(call.result_error, Some(("E".to_string(), "X".to_string())));
+    }
+
+    #[test]
+    fn unknown_ignorable_event_is_skipped() {
+        let mut state = SessionState::new("s1".into());
+        let mut unknown = event("future/event", 0, json!({"x": 1}));
+        unknown.ignorable = Some(true);
+        state.apply(&unknown);
+        assert!(state.reconstruction_ok());
+        assert!(state.protocol_error.is_none());
+    }
+
+    #[test]
+    fn unknown_required_event_refuses_reconstruction() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event("future/required", 0, json!({"x": 1})));
+        assert!(!state.reconstruction_ok());
+    }
+
+    #[test]
+    fn malformed_known_event_records_protocol_error() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event("assistant/message", 0, json!({"nope": true})));
+        assert!(state.protocol_error.is_some());
+        assert!(state.messages.is_empty());
+    }
+
+    #[test]
+    fn approval_policy_event_is_recorded() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event("approval/policy", 0, json!({"policy": "ask"})));
+        assert_eq!(state.approval_policy.as_deref(), Some("ask"));
+    }
+
+    #[test]
+    fn event_window_is_bounded() {
+        let mut state = SessionState::new("s1".into());
+        for i in 0..(EVENT_WINDOW_MAX as u64 + 50) {
+            state.apply(&event("todo/write", i, json!({"todos": []})));
+        }
+        assert_eq!(state.event_window.len(), EVENT_WINDOW_MAX);
+        assert_eq!(state.event_window.front().unwrap().seq, 50);
+        assert_eq!(
+            state.event_window.back().unwrap().seq,
+            EVENT_WINDOW_MAX as u64 + 49
+        );
+    }
+}

@@ -258,13 +258,26 @@ pub struct MessageLite {
 }
 
 impl MessageLite {
-    /// Concatenated text of all `text` blocks, in order.
+    /// Concatenated visible text: top-level `text` blocks plus, recursively,
+    /// the text inside `tool-result` blocks (a tool result message carries its
+    /// text nested in the block's `content`).
     pub fn text(&self) -> String {
-        self.content
-            .iter()
-            .filter_map(ContentBlock::as_text)
-            .collect::<Vec<_>>()
-            .join("")
+        let mut out = String::new();
+        collect_text(&self.content, &mut out);
+        out
+    }
+}
+
+/// Appends the visible text of `blocks`: `text` blocks verbatim, `tool-result`
+/// blocks recursed into their nested content. Reasoning and tool-call blocks
+/// contribute nothing.
+fn collect_text(blocks: &[ContentBlock], out: &mut String) {
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => out.push_str(text),
+            ContentBlock::ToolResult { content, .. } => collect_text(content, out),
+            _ => {}
+        }
     }
 }
 
@@ -278,14 +291,53 @@ pub struct AssistantMessageEventData {
     pub usage: Option<Value>,
 }
 
-/// `assistant/chunk` event payload: one raw stream chunk (`StreamChunk`).
-/// The typed `StreamChunk` mirror lands with the M1 fold; this keeps the raw
-/// value for M0 streaming verification.
+/// One raw streaming chunk emitted by adapters (`StreamChunk` from `dsh-llm`):
+/// `block-start`, `text-delta`, `reasoning-delta`, `tool-call-delta`,
+/// `block-end`, `usage`, or `finish`. Internally tagged by `type`; an unknown
+/// chunk kind fails deserialization and the fold treats it as opaque.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum StreamChunk {
+    BlockStart {
+        index: u64,
+        #[serde(rename = "blockType")]
+        block_type: String,
+    },
+    TextDelta {
+        index: u64,
+        text: String,
+    },
+    ReasoningDelta {
+        index: u64,
+        text: String,
+    },
+    ToolCallDelta {
+        index: u64,
+        id: String,
+        name: Option<String>,
+        #[serde(rename = "argumentsDelta")]
+        arguments_delta: String,
+    },
+    BlockEnd {
+        index: u64,
+        block: ContentBlock,
+    },
+    Usage {
+        usage: Value,
+    },
+    Finish {
+        reason: String,
+        #[serde(default)]
+        replay_state: Option<Value>,
+    },
+}
+
+/// `assistant/chunk` event payload: one raw stream chunk.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AssistantChunkEventData {
     pub turn: u64,
     pub step: u64,
-    pub chunk: Value,
+    pub chunk: StreamChunk,
 }
 
 /// `tool/call` event payload.
@@ -297,6 +349,46 @@ pub struct ToolCallEventData {
     pub call_id: String,
     pub name: String,
     pub arguments: String,
+}
+
+/// The optional internal failure identity on a `tool/result` event.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolErrorData {
+    pub name: String,
+    pub code: String,
+}
+
+/// `tool/result` event payload: the model-facing result plus optional
+/// internal failure identity and tool-private `meta`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolResultEventData {
+    pub turn: u64,
+    pub step: u64,
+    pub message: MessageLite,
+    #[serde(default)]
+    pub error: Option<ToolErrorData>,
+    #[serde(default)]
+    pub meta: Option<Value>,
+}
+
+/// `turn/start` event payload.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TurnStartEventData {
+    pub turn: u64,
+}
+
+/// `turn/end` event payload: closes turn `turn` with its terminal reason.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TurnEndEventData {
+    pub turn: u64,
+    pub reason: String,
+}
+
+/// `step/start` and `step/end` event payload.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StepEventData {
+    pub turn: u64,
+    pub step: u64,
 }
 
 /// `user/message` event payload (`UserMessage`).
@@ -338,6 +430,7 @@ pub mod method {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn initialize_params_serialize_camel_case() {
@@ -501,5 +594,44 @@ mod tests {
             SessionStatus::Idle
         );
         assert!(serde_json::from_str::<SessionStatus>("\"bogus\"").is_err());
+    }
+
+    #[test]
+    fn stream_chunk_variants_parse() {
+        let text: StreamChunk =
+            serde_json::from_value(json!({"type": "text-delta", "index": 0, "text": "hi"}))
+                .unwrap();
+        assert!(matches!(text, StreamChunk::TextDelta { text, .. } if text == "hi"));
+        let reasoning: StreamChunk =
+            serde_json::from_value(json!({"type": "reasoning-delta", "index": 0, "text": "think"}))
+                .unwrap();
+        assert!(matches!(reasoning, StreamChunk::ReasoningDelta { .. }));
+        let tool: StreamChunk = serde_json::from_value(json!({
+            "type": "tool-call-delta", "index": 0, "id": "c1", "name": "bash",
+            "argumentsDelta": "{\"cmd\":"
+        }))
+        .unwrap();
+        assert!(matches!(tool, StreamChunk::ToolCallDelta { id, .. } if id == "c1"));
+        let block_end: StreamChunk = serde_json::from_value(json!({
+            "type": "block-end", "index": 0,
+            "block": {"type": "text", "text": "done"}
+        }))
+        .unwrap();
+        assert!(matches!(block_end, StreamChunk::BlockEnd { .. }));
+        let finish: StreamChunk =
+            serde_json::from_value(json!({"type": "finish", "reason": "stop"})).unwrap();
+        assert!(matches!(finish, StreamChunk::Finish { reason, .. } if reason == "stop"));
+        // Unknown chunk kinds fail loudly; the fold treats them as opaque.
+        assert!(serde_json::from_value::<StreamChunk>(json!({"type": "future-chunk"})).is_err());
+    }
+
+    #[test]
+    fn assistant_chunk_data_parses_typed_chunk() {
+        let v = json!({
+            "turn": 1, "step": 1,
+            "chunk": { "type": "text-delta", "index": 0, "text": "ping" }
+        });
+        let d: AssistantChunkEventData = serde_json::from_value(v).unwrap();
+        assert!(matches!(d.chunk, StreamChunk::TextDelta { text, .. } if text == "ping"));
     }
 }
