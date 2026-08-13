@@ -4,5 +4,7 @@
 //! Ratatui buffer; views hold no protocol or process logic.
 
 pub mod conversation;
+pub mod input;
 
 pub use conversation::ConversationView;
+pub use input::InputView;

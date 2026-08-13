@@ -6,10 +6,10 @@ license.workspace = true
 description = "Ratatui interface layer for the dsh TUI client (views land in M1)"
 
 [dependencies]
-crossterm = "0.29.0"
+crossterm = "0.28.1"
 dsh-client = { path = "../dsh-client" }
 dsh-wire = { path = "../dsh-wire" }
-ratatui = "0.30.2"
+ratatui = "0.29.0"
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tui-textarea = "0.7.0"

@@ -55,11 +55,27 @@ const server = http.createServer(async (req, res) => {
       respond(res, 200, body, 'application/octet-stream');
       return;
     }
-    // Sparse index file: /<prefix>/<crate> (cached in memory).
+    // Sparse index file: /<prefix>/<crate> (cached in memory). Cargo requests
+    // hyphenated crate names with underscores in the path; the real index
+    // keeps the hyphen, so a 404 falls back to the swapped spelling.
     const hit = cache.get(path);
     if (hit) return respond(res, 200, hit.body, hit.type);
-    const body = await fetchBytes(`${INDEX}${path}`);
-    const type = path.includes('/') ? 'application/json' : 'application/json';
+    let body;
+    try {
+      body = await fetchBytes(`${INDEX}${path}`);
+    } catch (e) {
+      if (e.message.includes('-> 404')) {
+        const swapped = path.replaceAll('_', '-');
+        if (swapped !== path) {
+          body = await fetchBytes(`${INDEX}${swapped}`);
+        } else {
+          throw e;
+        }
+      } else {
+        throw e;
+      }
+    }
+    const type = 'application/json';
     cache.set(path, { body, type });
     respond(res, 200, body, type);
   } catch (e) {
