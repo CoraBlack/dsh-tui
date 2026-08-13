@@ -1,8 +1,14 @@
 //! dsh-tui — the Ratatui interface layer of the dsh TUI client.
 //!
-//! Scaffolded in M0; the conversation view, input area, status bar, session
-//! list, and approval panel land in M1–M4. Rendering reads the fold state
-//! from `dsh-client`; this crate holds no protocol or process logic.
+//! Scaffolded in M0; the app state machine lands in M1-3, the conversation
+//! view, input area, and status bar in M1-4..M1-6, the session list and
+//! approval panel in M3/M4. Rendering reads the fold state from `dsh-client`;
+//! this crate holds no protocol or process logic.
+
+pub mod app;
+pub mod views;
+
+pub use app::{App, AppState, LoopEvent};
 
 pub const NAME: &str = "dsh-tui";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

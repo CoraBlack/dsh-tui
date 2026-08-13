@@ -1,0 +1,212 @@
+//! App state machine — the TUI's top-level model: session store, active
+//! session, lifecycle state, and dirty marking for the immediate-mode render
+//! loop.
+
+use dsh_client::{ClientEvent, SessionState, SessionStore};
+use dsh_wire::types::SessionStatus;
+
+/// Whole-app lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppState {
+    /// Runtime handshake not yet complete (no client event seen).
+    Booting,
+    /// Connected; no turn in flight.
+    Ready,
+    /// At least one session's agent is running a turn.
+    Running,
+    /// Quit requested; the loop drains and exits.
+    Quitting,
+}
+
+/// One iteration of the TUI event loop.
+#[derive(Debug)]
+pub enum LoopEvent {
+    /// A terminal event (key, mouse, resize) from the crossterm thread.
+    Terminal(crossterm::event::Event),
+    /// A typed client event from the runtime stream.
+    Client(ClientEvent),
+    /// A render tick (drives streaming redraws between protocol events).
+    Tick,
+}
+
+/// Top-level TUI model.
+#[derive(Debug)]
+pub struct App {
+    pub state: AppState,
+    pub store: SessionStore,
+    /// The session the conversation view shows; the first-known session is
+    /// auto-selected. Session switching arrives with the M3 session list.
+    pub active_session: Option<String>,
+    /// Transient status line (errors, notices); cleared on next draw.
+    pub message: Option<String>,
+    /// Set whenever the renderable state changed; the loop clears it after
+    /// each frame.
+    pub dirty: bool,
+}
+
+impl App {
+    pub fn new() -> Self {
+        App {
+            state: AppState::Booting,
+            store: SessionStore::new(),
+            active_session: None,
+            message: None,
+            dirty: true,
+        }
+    }
+
+    /// The fold state of the active session, when one exists.
+    pub fn active_state(&self) -> Option<&SessionState> {
+        self.active_session
+            .as_deref()
+            .and_then(|id| self.store.get(id))
+    }
+
+    /// Applies one typed client event: folds it into the store, auto-selects
+    /// the first session, recomputes the lifecycle state, and marks dirty.
+    pub fn apply_client_event(&mut self, event: ClientEvent) {
+        self.store.apply(&event);
+        self.sync_active_session();
+        self.refresh_state();
+        self.dirty = true;
+    }
+
+    /// Applies one loop event; terminal events and ticks only mark dirty.
+    pub fn apply_loop_event(&mut self, event: LoopEvent) {
+        match event {
+            LoopEvent::Client(event) => self.apply_client_event(event),
+            LoopEvent::Terminal(_) | LoopEvent::Tick => self.dirty = true,
+        }
+    }
+
+    /// Requests shutdown; the state is sticky against later refresh.
+    pub fn request_quit(&mut self) {
+        self.state = AppState::Quitting;
+        self.dirty = true;
+    }
+
+    /// Marks the frame as rendered.
+    pub fn mark_clean(&mut self) {
+        self.dirty = false;
+    }
+
+    fn sync_active_session(&mut self) {
+        if self.active_session.is_none() {
+            self.active_session = self.store.ids().first().cloned();
+        }
+    }
+
+    fn refresh_state(&mut self) {
+        if self.state == AppState::Quitting {
+            return;
+        }
+        let any_running = self
+            .store
+            .sessions()
+            .any(|session| session.status == SessionStatus::Running);
+        self.state = if any_running {
+            AppState::Running
+        } else {
+            AppState::Ready
+        };
+    }
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsh_client::ClientEvent;
+    use dsh_wire::types::{SessionEventNotification, SessionStatusNotification};
+    use serde_json::json;
+
+    fn event_notification(kind: &str, seq: u64) -> ClientEvent {
+        ClientEvent::SessionEvent(SessionEventNotification {
+            session_id: "s1".into(),
+            event: serde_json::from_value(json!({
+                "type": kind, "seq": seq, "time": seq,
+                "data": json!({"turn": 1, "reason": "success"})
+            }))
+            .unwrap(),
+        })
+    }
+
+    fn status(status: SessionStatus) -> ClientEvent {
+        ClientEvent::SessionStatus(SessionStatusNotification {
+            session_id: "s1".into(),
+            status,
+        })
+    }
+
+    #[test]
+    fn new_app_starts_booting_and_dirty() {
+        let app = App::new();
+        assert_eq!(app.state, AppState::Booting);
+        assert!(app.dirty);
+        assert!(app.active_session.is_none());
+    }
+
+    #[test]
+    fn first_client_event_selects_active_session() {
+        let mut app = App::new();
+        app.apply_client_event(event_notification("turn/start", 0));
+        assert_eq!(app.active_session.as_deref(), Some("s1"));
+        assert_eq!(app.state, AppState::Ready);
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn running_status_drives_state_and_idle_returns() {
+        let mut app = App::new();
+        app.apply_client_event(event_notification("turn/start", 0));
+        app.apply_client_event(status(SessionStatus::Running));
+        assert_eq!(app.state, AppState::Running);
+        app.apply_client_event(status(SessionStatus::Idle));
+        assert_eq!(app.state, AppState::Ready);
+    }
+
+    #[test]
+    fn quitting_is_sticky() {
+        let mut app = App::new();
+        app.request_quit();
+        assert_eq!(app.state, AppState::Quitting);
+        // Later client events must not resurrect a quitting app.
+        app.apply_client_event(status(SessionStatus::Running));
+        assert_eq!(app.state, AppState::Quitting);
+    }
+
+    #[test]
+    fn loop_events_mark_dirty_and_tick_does_not_change_state() {
+        let mut app = App::new();
+        app.apply_client_event(event_notification("turn/start", 0));
+        app.mark_clean();
+        assert!(!app.dirty);
+        app.apply_loop_event(LoopEvent::Tick);
+        assert!(app.dirty);
+        assert_eq!(app.state, AppState::Ready);
+        app.mark_clean();
+        app.apply_loop_event(LoopEvent::Terminal(crossterm::event::Event::Resize(80, 24)));
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn active_state_accessor_matches_active_session() {
+        let mut app = App::new();
+        app.apply_client_event(event_notification("turn/start", 0));
+        let state = app.active_state().expect("active session state");
+        assert_eq!(state.session_id, "s1");
+    }
+
+    #[test]
+    fn mark_clean_clears_dirty() {
+        let mut app = App::new();
+        assert!(app.dirty);
+        app.mark_clean();
+        assert!(!app.dirty);
+    }
+}
