@@ -1,0 +1,10 @@
+[package]
+name = "dsh-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ratatui interface layer for the dsh TUI client (views land in M1)"
+
+[dependencies]
+dsh-client = { path = "../dsh-client" }
+tokio = { workspace = true }

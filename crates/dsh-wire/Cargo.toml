@@ -1,0 +1,16 @@
+[package]
+name = "dsh-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire mirror of the dsh SDK JSON-RPC protocol: serde types, NDJSON line transport, JSON-RPC peer"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
