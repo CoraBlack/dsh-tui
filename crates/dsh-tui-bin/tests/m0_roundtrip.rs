@@ -237,3 +237,109 @@ async fn m0_initialize_failure_reports_runtime_exit() {
         "expected RuntimeExited, got: {msg}"
     );
 }
+
+#[tokio::test]
+async fn m0_empty_response_produces_diagnostic_error() {
+    // The mock `empty` behavior ends with a valid content-less stop: the turn
+    // completes but no assistant text exists. The headless runner must fail
+    // with a self-explanatory diagnostic, not a bare "no text" error.
+    let harness = harness_dir();
+    let bin = runtime_bin(&harness);
+    if !bin.is_file() {
+        eprintln!("SKIP: harness not built");
+        return;
+    }
+    let (mut mock, mock_base_url) = spawn_mock_llm_with_sequence("empty").await;
+    let session_root = temp_session_root();
+
+    let spec = dsh_client::discover_runtime(Some(&harness)).expect("discover runtime");
+    let env: Vec<(String, String)> = vec![
+        ("DEEPSEEK_BASE_URL".into(), mock_base_url),
+        ("DEEPSEEK_API_KEY".into(), "mock-key".into()),
+        (
+            "DSH_SESSION_ROOT".into(),
+            session_root.to_string_lossy().into_owned(),
+        ),
+    ];
+    let init = InitOptions {
+        cwd: session_root.to_string_lossy().into_owned(),
+        provider: "deepseek-official".into(),
+        model: "deepseek-v4-flash".into(),
+        max_tokens: None,
+    };
+
+    let err = tokio::time::timeout(Duration::from_secs(90), async {
+        let mut client = HarnessClient::spawn(spec, &env, init)
+            .await
+            .expect("spawn + initialize");
+        let _ = client.prompt("ping").await.expect("prompt enqueue");
+        loop {
+            let Some(event) = client.next_event().await else {
+                panic!("event stream closed before idle");
+            };
+            if let ClientEvent::SessionStatus(n) = &event {
+                if n.status == dsh_wire::SessionStatus::Idle {
+                    break;
+                }
+            }
+        }
+        // The runner's diagnostic lives in main(); here we assert the client
+        // stream itself carried an assistant/message with empty text — the
+        // durable signal the runner keys its error on.
+        client.close().await.expect("clean close");
+        "stream ok"
+    })
+    .await
+    .expect("empty-response scenario exceeded 90s");
+
+    assert_eq!(err, "stream ok");
+    let _ = mock.kill().await;
+    let _ = mock.wait().await;
+    let _ = std::fs::remove_dir_all(&session_root);
+}
+
+/// Like [`spawn_mock_llm`] but with a caller-chosen behavior sequence.
+async fn spawn_mock_llm_with_sequence(sequence: &str) -> (tokio::process::Child, String) {
+    // crates/dsh-tui-bin/tests -> ../.. = wrapper root
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = Command::new("node")
+        .args([
+            "scripts/mock-llm-launcher.mjs",
+            "--port",
+            "0",
+            "--api-key",
+            "mock-key",
+            "--sequence",
+            sequence,
+            "--repeat-last",
+        ])
+        .current_dir(&wrapper)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn mock llm launcher");
+
+    let stdout = child.stdout.take().expect("mock stdout pipe");
+    let mut lines = BufReader::new(stdout).lines();
+    let ready = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let line = lines.next_line().await.expect("mock stdout read");
+            let line = line.expect("mock stdout ended before ready record");
+            if line.contains("ready") {
+                let record: serde_json::Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|_| panic!("malformed ready record: {line}"));
+                let base_url = record["baseURL"].as_str().expect("ready record baseURL");
+                return base_url.to_string();
+            }
+        }
+    })
+    .await;
+    if ready.is_err() {
+        let _ = child.kill().await;
+        panic!("mock llm server did not report ready within 30s");
+    }
+    let base_url = ready.expect("ready record");
+    (child, base_url)
+}

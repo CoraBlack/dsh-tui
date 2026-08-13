@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use dsh_client::{discover_runtime, ClientError, ClientEvent, HarnessClient, InitOptions};
-use dsh_wire::types::AssistantMessageEventData;
+use dsh_wire::types::{AssistantMessageEventData, ContentBlock};
 
 const DEFAULT_PROVIDER: &str = "deepseek-official";
 const DEFAULT_MODEL: &str = "deepseek-v4-flash";
@@ -124,23 +124,48 @@ async fn run(args: Args) -> Result<(), ClientError> {
     tracing::info!(message_id = %message_id, "prompt queued");
 
     let mut final_text: Option<String> = None;
+    let mut reasoning_text: String = String::new();
+    let mut last_turn_end_reason: Option<String> = None;
+    let mut assistant_message_count = 0u64;
     loop {
         let Some(event) = client.next_event().await else {
             return Err(ClientError::Wire(dsh_wire::WireError::TransportClosed));
         };
         match &event {
             ClientEvent::SessionEvent(n) if n.event.kind == "assistant/message" => {
+                assistant_message_count += 1;
                 match serde_json::from_value::<AssistantMessageEventData>(n.event.data.clone()) {
                     Ok(data) => {
                         let text = data.message.text();
+                        let text_chars = text.chars().count();
                         if !text.is_empty() {
                             final_text = Some(text);
                         }
+                        for block in &data.message.content {
+                            if let ContentBlock::Reasoning { text } = block {
+                                reasoning_text.push_str(text);
+                            }
+                        }
+                        tracing::debug!(
+                            seq = n.event.seq,
+                            block_count = data.message.content.len(),
+                            text_chars,
+                            "assistant/message"
+                        );
                     }
                     Err(e) => {
                         tracing::warn!(seq = n.event.seq, error = %e, "assistant/message data parse failed")
                     }
                 }
+            }
+            ClientEvent::SessionEvent(n) if n.event.kind == "turn/end" => {
+                last_turn_end_reason = n
+                    .event
+                    .data
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .map(str::to_string);
+                tracing::debug!(seq = n.event.seq, reason = ?last_turn_end_reason, "turn/end");
             }
             ClientEvent::SessionStatus(n) => {
                 tracing::info!(session = %n.session_id, status = %n.status, "status");
@@ -151,7 +176,11 @@ async fn run(args: Args) -> Result<(), ClientError> {
             other => tracing::debug!("{}", other.summary()),
         }
     }
-    tracing::info!("turn finished");
+    tracing::info!(
+        assistant_message_count,
+        reasoning_chars = reasoning_text.chars().count(),
+        "turn finished"
+    );
 
     match final_text {
         Some(text) => {
@@ -160,9 +189,24 @@ async fn run(args: Args) -> Result<(), ClientError> {
             Ok(())
         }
         None => {
-            // Close anyway so the runtime is reaped, then report the gap.
+            // Close anyway so the runtime is reaped, then report the gap with
+            // enough context to tell "model failure" from "reasoning-only".
             let _ = client.close().await;
-            Err(ClientError::Handshake("no assistant text produced".into()))
+            let mut detail = format!(
+                "no assistant text produced (assistant/message events: {assistant_message_count})"
+            );
+            if let Some(reason) = &last_turn_end_reason {
+                detail.push_str(&format!("; last turn/end reason: {reason}"));
+            }
+            if !reasoning_text.is_empty() {
+                let preview: String = reasoning_text.chars().take(200).collect();
+                detail.push_str(&format!(
+                    "; model produced reasoning only ({} chars): {preview}",
+                    reasoning_text.chars().count()
+                ));
+            }
+            detail.push_str("; check DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL and runtime stderr");
+            Err(ClientError::Handshake(detail))
         }
     }
 }
