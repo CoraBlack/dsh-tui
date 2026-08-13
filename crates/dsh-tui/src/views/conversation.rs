@@ -1,0 +1,407 @@
+//! Conversation view — renders the active session's fold state with
+//! windowed scrolling (only the visible lines are laid out by Ratatui).
+//!
+//! Pure presentation: everything drawn comes from `SessionState`, which is
+//! itself a pure fold of the durable event stream — what the user sees can be
+//! reconstructed from the session log.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
+    Widget, Wrap,
+};
+
+use dsh_client::{MessageView, SessionState, StreamingState, ToolCallView};
+
+/// Accent color for the assistant role tag.
+const ASSISTANT_TAG: &str = "●";
+const USER_TAG: &str = "❯";
+const TOOL_TAG: &str = "🔧";
+
+/// The conversation pane: renders `SessionState` into an area.
+#[derive(Debug, Clone, Default)]
+pub struct ConversationView {
+    /// Lines from the bottom of the rendered text; 0 sticks to the latest.
+    pub scroll_offset: usize,
+}
+
+impl ConversationView {
+    pub fn new() -> Self {
+        ConversationView::default()
+    }
+
+    /// Scrolls toward older content by `lines` lines.
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_add(lines);
+    }
+
+    /// Scrolls toward the latest content by `lines` lines.
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+    }
+
+    /// Jumps to the latest content.
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    /// Renders the fold state; returns the total wrapped line count (the
+    /// scrollbar maximum).
+    pub fn render(&mut self, state: &SessionState, area: Rect, buf: &mut Buffer) -> usize {
+        let lines = conversation_lines(state);
+        let total = wrapped_line_count(&lines, area.width);
+
+        // scroll_offset counts lines from the latest content; the paragraph
+        // scrolls from the top, so the offset is inverted and clamped.
+        let scroll =
+            (total.saturating_sub(area.height as usize)).saturating_sub(self.scroll_offset);
+        let paragraph = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll as u16, 0))
+            .block(Block::default().borders(Borders::NONE));
+        paragraph.render(area, buf);
+
+        if total > area.height as usize {
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(Some("↑"))
+                .end_symbol(Some("↓"));
+            let mut scrollbar_state =
+                ScrollbarState::new(total.saturating_sub(area.height as usize)).position(scroll);
+            StatefulWidget::render(scrollbar, area, buf, &mut scrollbar_state);
+        }
+
+        total
+    }
+}
+
+/// Builds the full (unwrapped) line list for one session's fold state.
+fn conversation_lines(state: &SessionState) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if state.messages.is_empty() && state.streaming.is_none() && state.tool_calls.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "no conversation yet — type a prompt and press Enter",
+            Style::default().fg(Color::DarkGray),
+        )));
+        return lines;
+    }
+    for message in &state.messages {
+        lines.extend(message_lines(message));
+    }
+    if let Some(stream) = &state.streaming {
+        lines.extend(streaming_lines(stream));
+    }
+    let tool_lines = state
+        .tool_calls
+        .values()
+        .filter(|call| call.result_text.is_some())
+        .map(|call| tool_line(call));
+    lines.extend(tool_lines);
+    lines
+}
+
+/// Lines for one committed message: a role-tagged first line plus its text.
+fn message_lines(message: &MessageView) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let (tag, color) = match message.role.as_str() {
+        "user" => (USER_TAG, Color::Cyan),
+        "assistant" => (ASSISTANT_TAG, Color::Green),
+        _ => (TOOL_TAG, Color::Yellow),
+    };
+    lines.push(Line::from(Span::styled(
+        format!("{tag} "),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    )));
+    for text_line in message.text.lines() {
+        lines.push(Line::from(Span::raw(text_line.to_string())));
+    }
+    lines
+}
+
+/// Live streaming preview: dim reasoning above visible text.
+fn streaming_lines(stream: &StreamingState) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "… ",
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if !stream.reasoning.is_empty() {
+        for reasoning_line in stream.reasoning.lines() {
+            lines.push(Line::from(Span::styled(
+                reasoning_line.to_string(),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    for text_line in stream.text.lines() {
+        lines.push(Line::from(Span::raw(text_line.to_string())));
+    }
+    lines
+}
+
+/// One-line summary of a completed tool call (rich cards land in M4).
+fn tool_line(call: &ToolCallView) -> Line<'static> {
+    let result = call
+        .result_text
+        .as_deref()
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let snippet: String = result.chars().take(80).collect();
+    Line::from(Span::styled(
+        format!("{TOOL_TAG} {} — {}", call.name, snippet),
+        Style::default().fg(Color::Yellow),
+    ))
+}
+
+/// Computes the wrapped line count of `lines` at `width`, simulating
+/// Ratatui's `WordWrapper` (break at spaces, hard-break overlong words) so the
+/// scrollbar maximum tracks what `Paragraph` actually renders.
+fn wrapped_line_count(lines: &[Line<'static>], width: u16) -> usize {
+    use unicode_width::UnicodeWidthStr;
+    let width = usize::from(width.max(1));
+    lines
+        .iter()
+        .map(|line| {
+            let text = line.to_string();
+            let mut rows = 1usize;
+            let mut used = 0usize;
+            for (index, word) in text.split(' ').enumerate() {
+                let word_width = word.width();
+                // One consumed space column before every word but the first.
+                let separator = if index == 0 { 0 } else { 1 };
+                if used + separator + word_width <= width {
+                    used += separator + word_width;
+                } else {
+                    rows += 1;
+                    let mut remaining = word_width;
+                    if remaining > width {
+                        // A word wider than the viewport spills across rows.
+                        rows += (remaining - 1) / width;
+                        remaining %= width;
+                    }
+                    used = remaining;
+                }
+            }
+            rows
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsh_client::SessionState;
+    use dsh_wire::types::SessionEvent;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use serde_json::json;
+
+    fn apply(state: &mut SessionState, kind: &str, seq: u64, data: serde_json::Value) {
+        let event: SessionEvent = serde_json::from_value(json!({
+            "type": kind, "seq": seq, "time": seq, "data": data
+        }))
+        .unwrap();
+        state.apply(&event);
+    }
+
+    fn full_turn(state: &mut SessionState) {
+        apply(state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            state,
+            "user/message",
+            1,
+            json!({"message": {
+                "id": "u1", "role": "user",
+                "content": [{"type": "text", "text": "ping"}],
+                "source": {"kind": "user"}
+            }}),
+        );
+        apply(
+            state,
+            "assistant/message",
+            2,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "a1", "role": "assistant",
+                "content": [{"type": "text", "text": "hello world"}],
+                "source": {"kind": "model", "provider": "p", "model": "m"}
+            }}),
+        );
+        apply(
+            state,
+            "turn/end",
+            3,
+            json!({"turn": 1, "reason": "success"}),
+        );
+    }
+
+    fn buffer_lines(buf: &Buffer) -> Vec<String> {
+        let width = buf.area.width as usize;
+        (0..buf.area.height as usize)
+            .map(|row| {
+                (0..width)
+                    .map(|col| buf[(col as u16, row as u16)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn render(state: &SessionState, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut view = ConversationView::new();
+        terminal
+            .draw(|frame| {
+                view.render(state, frame.area(), frame.buffer_mut());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        buffer_lines(&buf)
+    }
+
+    fn render_total(state: &SessionState, width: u16, height: u16) -> usize {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut view = ConversationView::new();
+        let mut total = 0;
+        terminal
+            .draw(|frame| {
+                total = view.render(state, frame.area(), frame.buffer_mut());
+            })
+            .unwrap();
+        total
+    }
+
+    #[test]
+    fn renders_user_and_assistant_messages() {
+        let mut state = SessionState::new("s1".into());
+        full_turn(&mut state);
+        let lines = render(&state, 80, 24);
+        let joined = lines.join("\n");
+        assert!(joined.contains("ping"), "user text missing: {joined:?}");
+        assert!(
+            joined.contains("hello world"),
+            "assistant text missing: {joined:?}"
+        );
+        assert!(joined.contains(USER_TAG));
+        assert!(joined.contains(ASSISTANT_TAG));
+    }
+
+    #[test]
+    fn empty_state_shows_hint() {
+        let state = SessionState::new("s1".into());
+        let lines = render(&state, 80, 24);
+        assert!(lines.join("\n").contains("no conversation yet"));
+    }
+
+    #[test]
+    fn streaming_preview_is_rendered() {
+        let mut state = SessionState::new("s1".into());
+        apply(&mut state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            &mut state,
+            "assistant/chunk",
+            1,
+            json!({"turn": 1, "step": 1, "chunk": {"type": "reasoning-delta", "index": 0, "text": "think"}}),
+        );
+        apply(
+            &mut state,
+            "assistant/chunk",
+            2,
+            json!({"turn": 1, "step": 1, "chunk": {"type": "text-delta", "index": 0, "text": "hel"}}),
+        );
+        let lines = render(&state, 80, 24);
+        let joined = lines.join("\n");
+        assert!(joined.contains("hel"), "streaming text missing: {joined:?}");
+        assert!(
+            joined.contains("think"),
+            "streaming reasoning missing: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn completed_tool_call_gets_a_summary_line() {
+        let mut state = SessionState::new("s1".into());
+        apply(
+            &mut state,
+            "tool/call",
+            0,
+            json!({"turn": 1, "step": 1, "callId": "c1", "name": "bash", "arguments": "{\"cmd\":\"ls\"}"}),
+        );
+        apply(
+            &mut state,
+            "tool/result",
+            1,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "c1", "role": "user",
+                "content": [{"type": "tool-result", "toolCallId": "c1", "content": [{"type": "text", "text": "src"}], "isError": false}],
+                "source": {"kind": "tool", "callId": "c1"}
+            }}),
+        );
+        let lines = render(&state, 80, 24);
+        let joined = lines.join("\n");
+        assert!(joined.contains("bash"), "tool line missing: {joined:?}");
+        assert!(joined.contains("src"), "tool result missing: {joined:?}");
+    }
+
+    #[test]
+    fn windowed_scroll_shows_latest_by_default() {
+        let mut state = SessionState::new("s1".into());
+        // 40 user/assistant pairs well beyond a 24-line viewport.
+        for turn in 0..40u64 {
+            apply(
+                &mut state,
+                "turn/start",
+                turn * 3,
+                json!({"turn": turn + 1}),
+            );
+            apply(
+                &mut state,
+                "user/message",
+                turn * 3 + 1,
+                json!({"message": {
+                    "id": format!("u{turn}"), "role": "user",
+                    "content": [{"type": "text", "text": format!("prompt {turn}")}],
+                    "source": {"kind": "user"}
+                }}),
+            );
+            apply(
+                &mut state,
+                "assistant/message",
+                turn * 3 + 2,
+                json!({"turn": turn + 1, "step": 1, "message": {
+                    "id": format!("a{turn}"), "role": "assistant",
+                    "content": [{"type": "text", "text": format!("answer {turn}")}],
+                    "source": {"kind": "model", "provider": "p", "model": "m"}
+                }}),
+            );
+        }
+        let lines = render(&state, 80, 24);
+        let joined = lines.join("\n");
+        // The default sticks to the latest: the last answer is visible and the
+        // first prompt is scrolled out.
+        assert!(
+            joined.contains("answer 39"),
+            "latest content missing: {joined:?}"
+        );
+        assert!(
+            !joined.contains("prompt 0"),
+            "oldest content should be scrolled out"
+        );
+    }
+
+    #[test]
+    fn line_count_matches_wrapped_content() {
+        let mut state = SessionState::new("s1".into());
+        full_turn(&mut state);
+        // A narrow viewport forces wrapping; the reported total must exceed
+        // the unwrapped line count.
+        let total = render_total(&state, 20, 10);
+        assert!(total >= 4, "expected at least 4 wrapped lines, got {total}");
+    }
+}

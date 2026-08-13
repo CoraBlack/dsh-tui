@@ -1,5 +1,7 @@
 target/
+.pnpm-store/
 .sessions/
 .cargo/
 .cargo-home/
+.logs/
 *.log
