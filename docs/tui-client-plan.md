@@ -92,21 +92,23 @@ deepseek-client/
 
 ---
 
-## 5. M1 — 对话核心
+## 5. M1 — 对话核心 ✅ 已完成（2026-08，9 次提交）
 
 目标：完整对话闭环——多行输入、流式渲染、状态栏、退出清理。
 
+> 实现偏差（以代码为准）：① fold 的事件窗口按到达序保留（seq 排序/去重在 live 流中天然有序）；② 事件循环直接放在 `dsh-tui-bin`（`main.rs`），`dsh-tui` 只提供 `App`/`LoopEvent`；③ `session/cancel` 占位为 `Unsupported` 错误而非 no-op；④ M1-7 的"运行中 Ctrl+C"路径在 M2 前为直接关闭；⑤ harness 快照 JSONL fixtures 未接入（以合成事件 + 真实运行时集成测试覆盖）。
+
 | # | 任务（文件级） | 验收 |
 |---|---|---|
-| M1-1 | `dsh-client/src/session.rs`：`SessionState` fold——事件窗口（按 seq 有序、去重、忽略 shadowed）、消息列表（user/message、assistant/message）、assistant 文本累积（`assistant/chunk` append）、tool call/result 关联表、step/turn 状态、reasoning 块分离、`approval/policy` 事件记录；`fold(&mut self, event)` 纯函数 | 单测：用 harness 快照 JSONL（从 `vender/deepseek-harness/examples/**/tests/**/snapshots*` 与 `.sessions` fixtures 复制样例，`scripts/fetch-fixtures` 脚本固化来源与版本）驱动，断言 fold 结果；增量/乱序/重复事件用例 |
-| M1-2 | `dsh-client/src/client.rs` 增补：`cancel()`（M2 前为 no-op 占位）、事件流按 sessionId 路由、`SessionStatus` 状态机（running/idle 事件通知） | 单测：多会话路由、状态机转换 |
-| M1-3 | `dsh-tui/src/app.rs`：App 状态机（`Booting/Ready/Running/Idle/Quitting`）+ 输入缓冲 + 脏标记；`dsh-tui/src/event_loop.rs`：crossterm 事件线程（键盘/尺寸/鼠标可选）→ `mpsc`；协议通知 → `mpsc`；tick 30ms；`tokio::select!` 聚合 | 单测：状态机转换表（含异常路径：TransportClosed → Quitting） |
-| M1-4 | `dsh-tui/src/views/conversation.rs`：对话视图——按 fold 状态渲染：文本块 wrap（`unicode-width`）、**窗口化滚动**（只布局可见行，`Scrollbar`）、流式追加仅更新尾部行；工具调用先渲染为单行占位（M4 做卡片） | 视图快照测试（ratatui `TestBackend` 断言 buffer 文本）；长文本/宽字符（中文）布局用例 |
-| M1-5 | `dsh-tui/src/views/input.rs`：输入区（tui-textarea 或自绘）——多行、光标、`Enter` 发送 / `Alt+Enter` 换行、历史（↑↓）；发送后清空并置 Running | 快照测试：输入渲染、发送清空 |
-| M1-6 | `dsh-tui/src/views/statusbar.rs` + `keys.rs`：状态栏（会话/模型/连接/running-idle/错误）；键位表（对照方案第 6 节） | 快照测试 |
-| M1-7 | 退出清理：空闲 `Ctrl+C` → shutdown → 阶梯回收；运行中 `Ctrl+C` → 先尝试 `cancel()`（M2 前直接走关闭）；`SIGTERM`/窗口关闭（crossterm 事件）同样处理；stderr 日志（`tracing`） | 集成测试：运行中 Ctrl+C 无悬挂子进程；SIGTERM 后 5s 内全进程退出 |
-| M1-8 | `tests/m1_conversation.rs`：keyless 集成（mock LLM 序列 `reasoning_success,success` 等）——spawn 真实运行时 → 发 prompt → 驱动事件循环 → 断言渲染帧包含流式文本与最终 idle | 集成测试绿 |
-| M1-9 | 静态门禁：`cargo test --workspace`、`cargo clippy --workspace -- -D warnings`、`cargo fmt --check` | 全绿；README 更新 M1 段（运行、键位） |
+| M1-1 ✅ | `dsh-client/src/session.rs`：`SessionState` fold——事件窗口（有界）、消息列表（user/message、assistant/message）、assistant 文本累积（`assistant/chunk` append + `assistant/message` 提交点取代预览）、tool call/result 关联表、step/turn 状态、reasoning 块分离、`approval/policy` 事件记录、未知事件规则（ignorable 跳过 / required 拒绝重建）、畸形载荷记 `protocol_error` 不 panic；`apply(&mut self, event)` 纯函数 | 8 单测绿；dsh-wire 同步补 `StreamChunk`/`TurnStart/End`/`Step`/`ToolResult` 载荷镜像（+2 测试） |
+| M1-2 ✅ | `dsh-client/src/session_store.rs`：`SessionStore` 多会话路由（session.event/status、subagent 通知 → 首见顺序 fold 状态）；`status_of` 缺省 idle | 5 单测绿 |
+| M1-3 ✅ | `dsh-tui/src/app.rs`：App 状态机（`Booting/Ready/Running/Quitting`）+ 脏标记 + `LoopEvent`（Terminal/Client/Tick） | 7 单测绿；ratatui 0.29 + crossterm 0.28.1 + tui-textarea 0.7 对齐（版本分裂会出两份 crate） |
+| M1-4 ✅ | `dsh-tui/src/views/conversation.rs`：对话视图——wrap（WordWrapper 模拟行数）、窗口化滚动（offset 从最新内容起算，0 贴底）、滚动条、流式预览、工具单行摘要、已提交 reasoning 暗色展示 | 6 TestBackend 快照绿 |
+| M1-5 ✅ | `dsh-tui/src/views/input.rs`：输入区（tui-textarea）——多行、`Enter` 发送 / `Alt+Enter` 换行、历史（↑↓，去重、上限 100）；提交 trim + 空拒 | 7 单测绿 |
+| M1-6 ✅ | `dsh-tui/src/views/statusbar.rs` + `keys.rs`：状态栏（状态/会话/策略/告警/提示）；`KeyEvent → Action` 纯映射 | 10 单测绿 |
+| M1-7 ✅ | `dsh-tui-bin` 交互模式：crossterm 事件线程 → mpsc；tokio select（终端事件/客户端事件/30ms tick/ctrl_c）；Submit 仅在 Ready 且显式标志时发送；所有退出路径恢复终端 + `client.close()`（协议 shutdown + dispose 阶梯）；`--headless` 保留 | 门禁绿 |
+| M1-8 ✅ | `tests/common` 共享辅助 + `tests/m1_conversation.rs`：真实运行时 `reasoning_success` turn → App fold → ConversationView 渲染帧断言（流式 chunk、提交文本+reasoning、帧含两者） | 集成绿（真实运行） |
+| M1-9 ✅ | 静态门禁 + README/计划更新 | 全绿（83 测试） |
 
 **出口标准**：一条 prompt 从输入到流式渲染到 idle 全闭环；退出无悬挂；快照/集成测试绿。
 
@@ -234,6 +236,16 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8000/v1 DEEPSEEK_API_KEY=mock-key DSH_SESSION
 3. **Windows dispose 阶梯**：taskkill 在沙箱被拒（Access denied）→ `process.rs` 实现为 taskkill 失败回退 `Child::start_kill()`（TerminateProcess），测试 `dispose_ladder_reaps_stubborn_child` 覆盖。
 4. **后台任务易丢**：本会话中后台 job 注册表多次重置（job 丢失、node 进程成孤儿）。长任务（harness 构建、cargo 门禁）统一后台跑 + `*> logfile` 重定向，靠文件而非 job 输出收集结果；孤儿进程不 kill（用户约束），靠幂等重跑与锁自愈。
 5. **M0 测试教训**：`cargo test` 卡死多为测试自身死锁——`responses_out_of_order` 顺序 await 与逆序响应互等（改 `tokio::join!`）、`close` 测试 `server.await` 等永不结束任务（改有界等待）、untagged 单例变体不匹配字符串（`SurfaceOp` 手写 Deserialize）。写并发/超时测试时先自查"谁在等谁"。
+
+## 14. M1 执行记录（2026-08）
+
+1. **版本分裂**：tui-textarea 0.7 依赖 ratatui ^0.29 / crossterm ^0.28，与 ratatui 0.30 + crossterm 0.29 并存会在树里出现**两份 crate**（Block/Widget/Input 类型全不兼容）。对齐方案：ratatui 0.29.0 + crossterm 0.28.1（`cargo tree -p dsh-tui | findstr ratatui` 排查）。
+2. **ratatui 0.29/0.30 API 差异**：`Scrollbar` 是 `StatefulWidget`（按值传）；`Paragraph::line_count` 私有（0.30）→ 自实现 WordWrapper 行数模拟；`Text::height()` 无宽度参数。
+3. **tui-textarea 0.7**：`TextArea::widget()` 已废弃（clippy 强制）→ 直接 `Widget::render(&textarea, ...)`；`Input::from(crossterm KeyEvent)` 在版本对齐后可用。
+4. **镜像脚本缺陷**：cargo 请求下划线路径（`tu/i_/tui_textarea`），crates.io 真实索引是连字符（`tu/i-/tui-textarea`）→ 镜像 404 时做 `_`→`-` 回退；版本解析靠索引文件最新条目（tui-textarea 无 0.8，只能降级 ratatui）。
+5. **测试数据要按真实载荷写**：`turn/end` 缺 `reason`、`approval/policy` 缺 `policy` 都会走"畸形载荷"路径而非被忽略——fold 的容错是特性，测试构造数据要符合协议。
+6. **渲染方向感**：Paragraph 从顶部滚动，`scroll_offset`（距最新内容的行数）要反转 + clamp；空态判断需包含 `tool_calls`。
+7. **日志卫生**（用户要求）：测试/门禁日志统一进 `.logs/`（gitignore），不再散落工作区根目录。
 
 ## 12. 端到端验收清单（最终）
 
