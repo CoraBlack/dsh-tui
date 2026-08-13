@@ -13,8 +13,10 @@ pub mod error;
 pub mod launcher;
 pub mod process;
 pub mod session;
+pub mod session_store;
 
 pub use client::{ClientEvent, HarnessClient, InitOptions};
 pub use error::ClientError;
 pub use launcher::{discover_runtime, RuntimeSpec};
 pub use session::{MessageView, SessionState, StreamingState, ToolCallView};
+pub use session_store::SessionStore;
