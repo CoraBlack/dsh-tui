@@ -145,8 +145,11 @@ dependencies = [
 name = "dsh-tui-bin"
 version = "0.1.0"
 dependencies = [
+ "crossterm",
  "dsh-client",
+ "dsh-tui",
  "dsh-wire",
+ "ratatui",
  "serde_json",
  "tokio",
  "tracing",

@@ -1,16 +1,32 @@
-//! dsh-tui-bin — M0 headless runner: spawn the runtime, handshake, prompt,
-//! stream events to stderr, print the final assistant text, exit cleanly.
-//! The Ratatui UI replaces this loop in M1.
+//! dsh-tui-bin — the dsh TUI client entry point.
+//!
+//! Default mode boots the Ratatui interface against a spawned SDK runtime;
+//! `--headless` keeps the M0 runner (prompt once, print the final assistant
+//! text) for scripting and integration tests.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crossterm::event::{Event as TermEvent, KeyCode, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use dsh_client::{discover_runtime, ClientError, ClientEvent, HarnessClient, InitOptions};
+use dsh_tui::views::{ConversationView, InputView, StatusBar};
+use dsh_tui::{map_event, Action, App, AppState, LoopEvent};
 use dsh_wire::types::{AssistantMessageEventData, ContentBlock};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::Terminal;
+use tokio::sync::mpsc;
 
 const DEFAULT_PROVIDER: &str = "deepseek-official";
 const DEFAULT_MODEL: &str = "deepseek-v4-flash";
 const DEFAULT_PROMPT: &str = "ping";
+/// Render tick: streaming chunks arrive between protocol events, so the TUI
+/// redraws on a short timer while a turn runs.
+const TICK_INTERVAL_MS: u64 = 30;
 
 struct Args {
     runtime_dir: Option<PathBuf>,
@@ -20,16 +36,18 @@ struct Args {
     model: String,
     max_tokens: Option<u64>,
     prompt: String,
+    headless: bool,
 }
 
 fn usage() -> String {
     format!(
-        "dsh-tui-bin (M0 headless runner)
+        "dsh-tui-bin — dsh TUI client
 
 USAGE:
     dsh-tui-bin [OPTIONS] [PROMPT]
 
 OPTIONS:
+    --headless        one-shot mode: prompt once, print the final text (default: TUI)
     --runtime-dir <dir>   harness checkout with a built lib (default: DSH_RUNTIME_DIR or vender/deepseek-harness)
     --config <file>       runtime cordis.yml (default: <runtime-dir>/examples/jsonrpc-agent/cordis.yml)
     --cwd <dir>           session working directory (default: current directory)
@@ -49,10 +67,12 @@ fn parse_args() -> Result<Args, String> {
         model: DEFAULT_MODEL.into(),
         max_tokens: None,
         prompt: DEFAULT_PROMPT.into(),
+        headless: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--headless" => args.headless = true,
             "--runtime-dir" => {
                 args.runtime_dir = Some(PathBuf::from(
                     it.next().ok_or("--runtime-dir needs a value")?,
@@ -98,27 +118,44 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(e) = run(args).await {
+    let result = if args.headless {
+        run_headless(args).await
+    } else {
+        run_tui(args).await
+    };
+    if let Err(e) = result {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
 
-async fn run(args: Args) -> Result<(), ClientError> {
+fn build_client_spec(args: &Args) -> Result<dsh_client::RuntimeSpec, ClientError> {
     let mut spec = discover_runtime(args.runtime_dir.as_deref())?;
-    if let Some(config) = args.config {
-        spec = spec.with_config(config);
+    if let Some(config) = &args.config {
+        spec = spec.with_config(config.clone());
     }
+    Ok(spec)
+}
 
-    let init = InitOptions {
+fn init_options(args: &Args) -> InitOptions {
+    InitOptions {
         cwd: args.cwd.to_string_lossy().into_owned(),
         provider: args.provider.clone(),
         model: args.model.clone(),
         max_tokens: args.max_tokens,
-    };
-    let mut client = HarnessClient::spawn(spec, &[], init).await?;
-    tracing::info!(session = %client.session_id(), capabilities = ?client.capabilities(), "runtime connected");
+    }
+}
+
+/// One-shot mode: prompt once and print the final assistant text.
+async fn run_headless(args: Args) -> Result<(), ClientError> {
+    let spec = build_client_spec(&args)?;
+    let mut client = HarnessClient::spawn(spec, &[], init_options(&args)).await?;
+    tracing::info!(
+        session = %client.session_id(),
+        capabilities = ?client.capabilities(),
+        "runtime connected"
+    );
 
     let message_id = client.prompt(&args.prompt).await?;
     tracing::info!(message_id = %message_id, "prompt queued");
@@ -207,6 +244,162 @@ async fn run(args: Args) -> Result<(), ClientError> {
             }
             detail.push_str("; check DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL and runtime stderr");
             Err(ClientError::Handshake(detail))
+        }
+    }
+}
+
+/// Interactive mode: the Ratatui event loop over the runtime stream.
+async fn run_tui(args: Args) -> Result<(), ClientError> {
+    let spec = build_client_spec(&args)?;
+    let mut client = HarnessClient::spawn(spec, &[], init_options(&args)).await?;
+    tracing::info!(session = %client.session_id(), "runtime connected");
+
+    enable_raw_mode().map_err(|e| ClientError::Launch(format!("raw mode: {e}")))?;
+    let mut stdout = std::io::stdout();
+    execute!(stdout, EnterAlternateScreen)
+        .map_err(|e| ClientError::Launch(format!("alternate screen: {e}")))?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal =
+        Terminal::new(backend).map_err(|e| ClientError::Launch(format!("terminal: {e}")))?;
+
+    // Terminal events arrive on a dedicated thread; the loop never blocks on
+    // input while protocol events stream.
+    let (term_tx, mut term_rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Ok(event) = crossterm::event::read() {
+            if term_tx.send(LoopEvent::Terminal(event)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut app = App::new();
+    let mut conversation = ConversationView::new();
+    let mut input = InputView::new();
+    let status_bar = StatusBar;
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(TICK_INTERVAL_MS));
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    let mut submit_requested = false;
+
+    let result: Result<(), ClientError> = loop {
+        tokio::select! {
+            event = term_rx.recv() => {
+                let Some(LoopEvent::Terminal(event)) = event else { break Ok(()) };
+                match handle_terminal_event(&event, &mut app, &mut input, &mut conversation) {
+                    TermResult::Quit => break Ok(()),
+                    TermResult::Submit => submit_requested = true,
+                    TermResult::Continue => {}
+                }
+            }
+            event = client.next_event() => {
+                let Some(event) = event else {
+                    break Err(ClientError::Wire(dsh_wire::WireError::TransportClosed));
+                };
+                app.apply_client_event(event);
+            }
+            _ = ticker.tick() => {
+                app.dirty = true;
+            }
+            _ = &mut ctrl_c => {
+                app.request_quit();
+                break Ok(());
+            }
+        }
+        // A Submit key sends the input buffer only while the app is ready.
+        if submit_requested && app.state == AppState::Ready {
+            if let Some(text) = input.submit() {
+                client.prompt(&text).await?;
+                app.message = Some("queued".into());
+            }
+            submit_requested = false;
+        }
+        if app.dirty {
+            let active = app.active_state();
+            terminal
+                .draw(|frame| {
+                    let chunks = Layout::vertical([
+                        Constraint::Min(3),
+                        Constraint::Length(3),
+                        Constraint::Length(1),
+                    ])
+                    .split(frame.area());
+                    if let Some(state) = active {
+                        conversation.render(state, chunks[0], frame.buffer_mut());
+                    }
+                    input.render(chunks[1], frame.buffer_mut());
+                    status_bar.render(&app, chunks[2], frame.buffer_mut());
+                })
+                .map_err(|e| ClientError::Launch(format!("draw: {e}")))?;
+            app.mark_clean();
+        }
+    };
+
+    // Cleanup: leave the alternate screen, then dispose the runtime.
+    disable_raw_mode().ok();
+    execute!(std::io::stdout(), LeaveAlternateScreen).ok();
+    let _ = client.close().await;
+    result
+}
+
+/// Outcome of handling one terminal event.
+enum TermResult {
+    /// The app should quit.
+    Quit,
+    /// The input buffer should be submitted (sent when the app is ready).
+    Submit,
+    /// Nothing further to do.
+    Continue,
+}
+
+/// Handles one terminal event; editor keys feed the input view, scroll keys
+/// move the conversation, and control keys act on the app.
+fn handle_terminal_event(
+    event: &TermEvent,
+    app: &mut App,
+    input: &mut InputView,
+    conversation: &mut ConversationView,
+) -> TermResult {
+    match map_event(event) {
+        Action::Quit => {
+            app.request_quit();
+            TermResult::Quit
+        }
+        Action::Submit => TermResult::Submit,
+        Action::Newline => {
+            input.feed(event);
+            TermResult::Continue
+        }
+        Action::HistoryPrev => {
+            input.history_prev();
+            TermResult::Continue
+        }
+        Action::HistoryNext => {
+            input.history_next();
+            TermResult::Continue
+        }
+        Action::ScrollUp => {
+            conversation.scroll_up(3);
+            TermResult::Continue
+        }
+        Action::ScrollDown => {
+            conversation.scroll_down(3);
+            TermResult::Continue
+        }
+        Action::ScrollBottom => {
+            conversation.scroll_to_bottom();
+            TermResult::Continue
+        }
+        Action::None => {
+            // Ctrl+C also arrives as a key event on some terminals; route it
+            // to quit even though the key map classifies it as unbound here.
+            if let TermEvent::Key(key) = event {
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    app.request_quit();
+                    return TermResult::Quit;
+                }
+            }
+            input.feed(event);
+            TermResult::Continue
         }
     }
 }

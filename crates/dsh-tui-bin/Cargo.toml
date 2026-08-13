@@ -10,8 +10,11 @@ name = "dsh-tui-bin"
 path = "src/main.rs"
 
 [dependencies]
+crossterm = "0.28.1"
 dsh-client = { path = "../dsh-client" }
+dsh-tui = { path = "../dsh-tui" }
 dsh-wire = { path = "../dsh-wire" }
+ratatui = "0.29.0"
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

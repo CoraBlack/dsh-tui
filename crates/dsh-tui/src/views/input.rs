@@ -5,7 +5,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders, Widget};
-use tui_textarea::{Input, Key, TextArea};
+use tui_textarea::{Input, TextArea};
 
 /// Maximum number of submitted prompts kept in history.
 pub const HISTORY_MAX: usize = 100;
@@ -115,7 +115,7 @@ impl InputView {
 
     /// Renders the editor into `area`.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
-        Widget::render(self.textarea.widget(), area, buf);
+        Widget::render(&self.textarea, area, buf);
     }
 
     fn set_history_entry(&mut self, index: usize) {
