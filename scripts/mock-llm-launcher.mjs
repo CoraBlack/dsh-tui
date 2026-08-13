@@ -26,6 +26,7 @@ const options = {
   repeatLast: argv.includes('--repeat-last'),
   randomSeed: argValue(argv, '--seed') === undefined ? undefined : Number(argValue(argv, '--seed')),
   ...(argValue(argv, '--success-text') === undefined ? {} : { successText: argValue(argv, '--success-text') }),
+  ...(argValue(argv, '--reasoning-text') === undefined ? {} : { reasoningText: argValue(argv, '--reasoning-text') }),
 }
 
 const server = await startMockLlmServer(options)

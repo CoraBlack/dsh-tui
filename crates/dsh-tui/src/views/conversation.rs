@@ -102,7 +102,8 @@ fn conversation_lines(state: &SessionState) -> Vec<Line<'static>> {
     lines
 }
 
-/// Lines for one committed message: a role-tagged first line plus its text.
+/// Lines for one committed message: a role-tagged first line, dim reasoning
+/// (collapse interaction lands in M4), then the visible text.
 fn message_lines(message: &MessageView) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let (tag, color) = match message.role.as_str() {
@@ -114,6 +115,12 @@ fn message_lines(message: &MessageView) -> Vec<Line<'static>> {
         format!("{tag} "),
         Style::default().fg(color).add_modifier(Modifier::BOLD),
     )));
+    for reasoning_line in message.reasoning.lines() {
+        lines.push(Line::from(Span::styled(
+            reasoning_line.to_string(),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     for text_line in message.text.lines() {
         lines.push(Line::from(Span::raw(text_line.to_string())));
     }
