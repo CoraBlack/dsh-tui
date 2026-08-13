@@ -6,9 +6,11 @@
 //! this crate holds no protocol or process logic.
 
 pub mod app;
+pub mod keys;
 pub mod views;
 
 pub use app::{App, AppState, LoopEvent};
+pub use keys::{map_event, map_key, Action};
 
 pub const NAME: &str = "dsh-tui";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

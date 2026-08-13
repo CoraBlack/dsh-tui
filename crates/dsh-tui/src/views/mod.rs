@@ -5,6 +5,8 @@
 
 pub mod conversation;
 pub mod input;
+pub mod statusbar;
 
 pub use conversation::ConversationView;
 pub use input::InputView;
+pub use statusbar::StatusBar;
