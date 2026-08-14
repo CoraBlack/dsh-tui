@@ -357,6 +357,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
             let hint_height = if hint_text.starts_with('/') { 1 } else { 0 };
             terminal
                 .draw(|frame| {
+                    // The conversation slot is ALWAYS present (even with no
+                    // session yet) and always consumed first, so the fixed
+                    // input/status slots never slide into the elastic area.
                     let mut constraints = vec![Constraint::Min(3)];
                     if approval_height > 0 {
                         constraints.push(Constraint::Length(approval_height as u16));
@@ -368,10 +371,8 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     constraints.push(Constraint::Length(1));
                     let chunks = Layout::vertical(constraints).split(frame.area());
                     let mut next = 0;
-                    if let Some(state) = active {
-                        conversation.render(state, chunks[next], frame.buffer_mut());
-                        next += 1;
-                    }
+                    conversation.render(active, chunks[next], frame.buffer_mut());
+                    next += 1;
                     if approval_height > 0 {
                         approval_panel.render(&approvals, chunks[next], frame.buffer_mut());
                         next += 1;

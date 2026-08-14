@@ -48,9 +48,17 @@ impl ConversationView {
         self.scroll_offset = 0;
     }
 
-    /// Renders the fold state; returns the total wrapped line count (the
-    /// scrollbar maximum).
-    pub fn render(&mut self, state: &SessionState, area: Rect, buf: &mut Buffer) -> usize {
+    /// Renders the fold state, or a placeholder when no session exists yet;
+    /// returns the total wrapped line count (the scrollbar maximum).
+    pub fn render(&mut self, state: Option<&SessionState>, area: Rect, buf: &mut Buffer) -> usize {
+        let Some(state) = state else {
+            let placeholder = Line::from(Span::styled(
+                "no session — start typing and press Enter",
+                Style::default().fg(Color::DarkGray),
+            ));
+            Paragraph::new(placeholder).render(area, buf);
+            return 1;
+        };
         let lines = conversation_lines(state);
         let total = wrapped_line_count(&lines, area.width);
 
@@ -258,7 +266,7 @@ mod tests {
             .collect()
     }
 
-    fn render(state: &SessionState, width: u16, height: u16) -> Vec<String> {
+    fn render(state: Option<&SessionState>, width: u16, height: u16) -> Vec<String> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
@@ -271,7 +279,7 @@ mod tests {
         buffer_lines(&buf)
     }
 
-    fn render_total(state: &SessionState, width: u16, height: u16) -> usize {
+    fn render_total(state: Option<&SessionState>, width: u16, height: u16) -> usize {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
@@ -285,10 +293,21 @@ mod tests {
     }
 
     #[test]
+    fn no_session_renders_placeholder() {
+        let lines = render(None, 80, 24);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("no session"),
+            "placeholder missing: {joined:?}"
+        );
+        assert_eq!(render_total(None, 80, 24), 1);
+    }
+
+    #[test]
     fn renders_user_and_assistant_messages() {
         let mut state = SessionState::new("s1".into());
         full_turn(&mut state);
-        let lines = render(&state, 80, 24);
+        let lines = render(Some(&state), 80, 24);
         let joined = lines.join("\n");
         assert!(joined.contains("ping"), "user text missing: {joined:?}");
         assert!(
@@ -302,7 +321,7 @@ mod tests {
     #[test]
     fn empty_state_shows_hint() {
         let state = SessionState::new("s1".into());
-        let lines = render(&state, 80, 24);
+        let lines = render(Some(&state), 80, 24);
         assert!(lines.join("\n").contains("no conversation yet"));
     }
 
@@ -322,7 +341,7 @@ mod tests {
             2,
             json!({"turn": 1, "step": 1, "chunk": {"type": "text-delta", "index": 0, "text": "hel"}}),
         );
-        let lines = render(&state, 80, 24);
+        let lines = render(Some(&state), 80, 24);
         let joined = lines.join("\n");
         assert!(joined.contains("hel"), "streaming text missing: {joined:?}");
         assert!(
@@ -350,7 +369,7 @@ mod tests {
                 "source": {"kind": "tool", "callId": "c1"}
             }}),
         );
-        let lines = render(&state, 80, 24);
+        let lines = render(Some(&state), 80, 24);
         let joined = lines.join("\n");
         assert!(joined.contains("bash"), "tool line missing: {joined:?}");
         assert!(joined.contains("src"), "tool result missing: {joined:?}");
@@ -388,7 +407,7 @@ mod tests {
                 }}),
             );
         }
-        let lines = render(&state, 80, 24);
+        let lines = render(Some(&state), 80, 24);
         let joined = lines.join("\n");
         // The default sticks to the latest: the last answer is visible and the
         // first prompt is scrolled out.
@@ -408,7 +427,7 @@ mod tests {
         full_turn(&mut state);
         // A narrow viewport forces wrapping; the reported total must exceed
         // the unwrapped line count.
-        let total = render_total(&state, 20, 10);
+        let total = render_total(Some(&state), 20, 10);
         assert!(total >= 4, "expected at least 4 wrapped lines, got {total}");
     }
 }

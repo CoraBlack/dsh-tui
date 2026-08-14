@@ -19,7 +19,7 @@ fn render_buffer(state: &dsh_client::SessionState, width: u16, height: u16) -> S
     let mut view = ConversationView::new();
     terminal
         .draw(|frame| {
-            view.render(state, frame.area(), frame.buffer_mut());
+            view.render(Some(state), frame.area(), frame.buffer_mut());
         })
         .unwrap();
     let buf = terminal.backend().buffer().clone();
