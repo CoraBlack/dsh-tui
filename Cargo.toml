@@ -14,6 +14,7 @@ authors = ["Cora"]
 readme = "README.md"
 license = "MIT"
 keywords = ["deepseek", "deepseek-harness", "terminal", "tui"]
+repository = "https://github.com/CoraBlack/dsh-tui"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -27,3 +28,8 @@ unicode-width = "0.2"
 [profile.release]
 lto = true
 strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

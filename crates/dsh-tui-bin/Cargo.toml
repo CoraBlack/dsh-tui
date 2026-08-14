@@ -4,7 +4,14 @@ authors.workspace = true
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Binary entry for the dsh TUI client"
+
+[package.metadata.wix]
+upgrade-guid = "2AD0F408-4CA2-4C1C-A4B0-90C7DF748344"
+path-guid = "3D6058A1-146A-4CAF-A5FE-61AAEC32A1E3"
+license = false
+eula = false
 
 [[bin]]
 name = "dsh-tui-bin"
