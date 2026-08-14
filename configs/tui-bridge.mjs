@@ -1,15 +1,18 @@
 // tui-bridge.mjs — wrapper-owned cordis plugin: routes approval requests to
 // the TUI over a loopback HTTP channel and streams them back as durable
 // session events; cancels a live agent's active turn, switches its approval
-// policy, resumes persisted sessions, and queues follow-up prompts on demand.
-// Composed by configs/tui.cordis.yml; no vendored source is modified.
+// policy, resumes persisted sessions, queues follow-up prompts, and serves
+// the session list + raw logs from the session-query service. Composed by
+// configs/tui.cordis.yml; no vendored source is modified.
 // Endpoints: POST /answer {interactionId, decision} — resolve a pending
 // approval (allow|reject); POST /cancel {sessionId} — abort the live agent's
 // active turn ({kind:'user'} cancel cause); POST /policy {sessionId, policy}
 // — switch the agent's approval policy (ask|never) via the service API;
 // POST /resume {sessionId, provider?, model?, maxTokens?} — load a persisted
 // session and resume an agent on it (T6-0 POC; path B);
-// POST /prompt {sessionId, text} — queue a follow-up turn on a live agent.
+// POST /prompt {sessionId, text} — queue a follow-up turn on a live agent;
+// GET /sessions — newest-first session records with titles;
+// GET /session/{id} — one session's complete raw event log.
 // Port discovery: the loopback port is published to configs/.bridge-port at
 // startup (before any session exists to broadcast on); approval events also
 // carry it. Wrapper events must NOT be appended to session logs — the
@@ -22,7 +25,7 @@ import { writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'tui-bridge'
-export const inject = ['agents', 'approval']
+export const inject = ['agents', 'approval', 'sessionQuery']
 
 const APPROVAL_POLICIES = new Set(['ask', 'never'])
 
@@ -142,6 +145,49 @@ export async function apply(ctx) {
             res.end('ok')
           } catch (error) {
             res.writeHead(500)
+            res.end(error instanceof Error ? error.message : String(error))
+          }
+        })()
+        return
+      }
+      if (req.url === '/sessions' && req.method === 'GET') {
+        void (async () => {
+          try {
+            const records = await ctx.sessionQuery.listSessions()
+            const observations = await ctx.sessionQuery.readTitleSnapshots(
+              records.map((record) => record.header.id),
+            )
+            const titles = new Map()
+            for (const observation of observations) {
+              if (observation.status === 'fulfilled') {
+                titles.set(String(observation.sessionId), observation.value.title)
+              }
+            }
+            const sessions = records.map((record) => ({
+              id: String(record.header.id),
+              createdAt: record.header.createdAt,
+              live: record.live,
+              persisted: record.persisted,
+              title: titles.get(String(record.header.id))?.title ?? null,
+            }))
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ sessions }))
+          } catch (error) {
+            res.writeHead(500)
+            res.end(error instanceof Error ? error.message : String(error))
+          }
+        })()
+        return
+      }
+      if (req.url.startsWith('/session/') && req.method === 'GET') {
+        void (async () => {
+          try {
+            const sessionId = decodeURIComponent(req.url.slice('/session/'.length))
+            const snapshot = await ctx.sessionQuery.readSession(sessionId)
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ session: snapshot.session, events: snapshot.events }))
+          } catch (error) {
+            res.writeHead(404)
             res.end(error instanceof Error ? error.message : String(error))
           }
         })()
