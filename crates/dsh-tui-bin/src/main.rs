@@ -500,6 +500,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     TermResult::QuestionSubmit => {
                         submit_question_answer(&mut app, &mut question_panel);
                     }
+                    TermResult::QuestionSkip => {
+                        skip_pending_question(&mut app, &mut question_panel);
+                    }
                     TermResult::ToggleTool => {
                         // Enter with an empty input toggles the latest
                         // completed tool card.
@@ -705,6 +708,8 @@ enum TermResult {
     QuestionToggle,
     /// Enter on the question panel: submit the answers.
     QuestionSubmit,
+    /// Esc on the question panel: skip it (resolve with no answers).
+    QuestionSkip,
     /// Enter with an empty input and completed tool calls: toggle the
     /// latest tool card.
     ToggleTool,
@@ -809,6 +814,32 @@ fn submit_question_answer(app: &mut App, question_panel: &mut QuestionPanelView)
         }
         Err(e) => {
             app.set_message(format!("question answer failed: {e}"));
+        }
+    }
+}
+
+/// Skips the pending question by resolving it with NO answers, ignoring any
+/// current selections; the turn resumes without them (Esc).
+fn skip_pending_question(app: &mut App, question_panel: &mut QuestionPanelView) {
+    let Some(port) = app.bridge_port() else {
+        app.set_message("no bridge: cannot skip question");
+        return;
+    };
+    let Some(pending) = question_panel.pending.clone() else {
+        return;
+    };
+    match answer_question(
+        port,
+        &pending.ask_id,
+        &[],
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(()) => {
+            question_panel.set_pending(None);
+            app.set_message("question skipped");
+        }
+        Err(e) => {
+            app.set_message(format!("question skip failed: {e}"));
         }
     }
 }
@@ -1055,6 +1086,10 @@ fn handle_terminal_event(
                 }
                 KeyCode::Char(' ') => return TermResult::QuestionToggle,
                 KeyCode::Enter => return TermResult::QuestionSubmit,
+                // Esc skips the question: resolve with no answers so the
+                // turn resumes and the panel does not bounce back on the
+                // next poll.
+                KeyCode::Esc => return TermResult::QuestionSkip,
                 _ => {}
             }
         }
@@ -1192,6 +1227,43 @@ mod tests {
     }
 
     #[test]
+    fn esc_skips_the_pending_question() {
+        let mut app = App::new();
+        app.mark_connected();
+        let (mut input, mut conversation, mut session_list, mut question_panel) = empty_views();
+        question_panel.set_pending(Some(dsh_client::PendingQuestion {
+            ask_id: "q1".into(),
+            questions: vec![dsh_client::QuestionItem {
+                id: "i1".into(),
+                question: "pick one".into(),
+                detail: None,
+                header: None,
+                options: vec![dsh_client::QuestionOption {
+                    label: "a".into(),
+                    description: None,
+                }],
+                multi_select: false,
+            }],
+        }));
+        let result = handle_terminal_event(
+            &key_event(KeyCode::Esc, KeyModifiers::NONE),
+            &mut app,
+            &mut input,
+            &mut conversation,
+            &mut session_list,
+            &mut question_panel,
+        );
+        assert!(
+            matches!(result, TermResult::QuestionSkip),
+            "Esc on the question panel must skip, not feed the editor"
+        );
+        assert!(
+            question_panel.pending.is_some(),
+            "panel stays until the bridge answers"
+        );
+    }
+
+    #[test]
     fn release_events_do_not_move_the_session_list() {
         let mut app = App::new();
         app.mark_connected();
@@ -1208,7 +1280,9 @@ mod tests {
             },
             dsh_client::SessionSummary {
                 id: "s2".into(),
-                created_at: 1,
+                // Equal timestamps keep the input order under the list's
+                // live-first, newest-first sort.
+                created_at: 0,
                 live: false,
                 persisted: true,
                 title: None,
