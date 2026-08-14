@@ -7,7 +7,6 @@ repository = "https://github.com/CoraBlack/dsh-tui"
 description = "TUI client for deepseek-harness"
 license-file = "LICENSE"
 
-
 [workspace]
 resolver = "2"
 members = [
