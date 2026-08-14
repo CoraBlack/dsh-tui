@@ -1,15 +1,22 @@
 //! Text sanitizing at the render boundary.
 //!
-//! Model/tool output is untrusted terminal input: ANSI escape sequences and
-//! control characters would be interpreted by the terminal (color/cursor
-//! changes, line overwrites) and corrupt the TUI layout. Every text that
-//! enters a `Span` passes through [`sanitize`] first.
+//! Model/tool output is untrusted terminal input: ANSI escape sequences,
+//! control characters, and invisible/directional Unicode controls would be
+//! interpreted by the terminal (color/cursor changes, line overwrites,
+//! display reordering) and corrupt the TUI layout — or hide content.
+//! Every text that enters a `Span` passes through [`sanitize`] first.
 
-/// Strips ANSI escape sequences and control characters from one text run,
-/// keeping ordinary whitespace (including `\t` and `\n`) intact so
-/// multi-line content still wraps correctly. `\r` is dropped: Windows tool
-/// output commonly carries `\r\n`, and a lone `\r` would otherwise
-/// overwrite the rendered line.
+/// Strips ANSI escape sequences, control characters, zero-width/directional
+/// Unicode controls, and replacement characters from one text run, keeping
+/// ordinary whitespace (including `\t` and `\n`) intact so multi-line
+/// content still wraps correctly. `\r` is dropped: Windows tool output
+/// commonly carries `\r\n`, and a lone `\r` would otherwise overwrite the
+/// rendered line. The directional set mirrors the harness title cleaner
+/// (`dsh-session-title/src/normalize.ts`), which strips these as
+/// "directional and invisible controls that can make a displayed title
+/// deceptive" — tool output is untrusted input, and bidi overrides can
+/// reorder what the user sees. ZWNJ/ZWJ (`\u{200c}`/`\u{200d}`) are kept so
+/// emoji sequences still compose.
 pub fn sanitize(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -67,6 +74,23 @@ pub fn sanitize(text: &str) -> String {
             '\r' => {
                 i += 1;
             }
+            // Zero-width space, LRM/RLM, bidi overrides/isolates, word
+            // joiners, and BOM — invisible or display-reordering controls
+            // (the harness title cleaner's directional set).
+            '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}' => {
+                i += 1;
+            }
+            // U+FFFD: the replacement character — a lossy-decode residue,
+            // never real content.
+            '\u{fffd}' => {
+                i += 1;
+            }
             _ => {
                 out.push(ch);
                 i += 1;
@@ -116,5 +140,28 @@ mod tests {
         assert_eq!(sanitize("\x1b"), "");
         assert_eq!(sanitize("\x1b["), "");
         assert_eq!(sanitize("a\x1b[3"), "a");
+    }
+
+    #[test]
+    fn strips_zero_width_and_directional_controls() {
+        assert_eq!(sanitize("a\u{200b}b"), "ab");
+        assert_eq!(sanitize("\u{202e}evil\u{202c}text"), "eviltext");
+        assert_eq!(sanitize("\u{feff}BOM"), "BOM");
+        assert_eq!(sanitize("a\u{200e}b\u{200f}c"), "abc");
+        assert_eq!(sanitize("a\u{2060}b"), "ab");
+        assert_eq!(sanitize("a\u{2066}b\u{2069}c"), "abc");
+    }
+
+    #[test]
+    fn strips_replacement_character() {
+        assert_eq!(sanitize("bad\u{fffd}text"), "badtext");
+        assert_eq!(sanitize("\u{fffd}"), "");
+    }
+
+    #[test]
+    fn keeps_joiner_chars_for_emoji_composition() {
+        // ZWNJ/ZWJ are part of emoji sequences and must survive.
+        assert_eq!(sanitize("👨\u{200d}👩"), "👨\u{200d}👩");
+        assert_eq!(sanitize("a\u{200c}b"), "a\u{200c}b");
     }
 }
