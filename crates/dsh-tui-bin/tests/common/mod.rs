@@ -144,3 +144,35 @@ pub fn mock_env(base_url: &str, session_root: &Path) -> Vec<(String, String)> {
         ),
     ]
 }
+
+/// The wrapper root: crates/dsh-tui-bin/tests -> ../..
+/// Shared across test binaries; not every binary uses every helper.
+#[allow(dead_code)]
+pub fn wrapper_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Where the wrapper bridge publishes its loopback port (POC mechanism;
+/// T5-5 replaces it with the `tui/bridge-ready` broadcast).
+#[allow(dead_code)]
+pub fn bridge_port_file() -> PathBuf {
+    wrapper_root().join("configs/.bridge-port")
+}
+
+/// Polls the bridge port file until the bridge announces its loopback port.
+#[allow(dead_code)]
+pub async fn wait_for_bridge_port(timeout: Duration) -> u16 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(bridge_port_file()) {
+            if let Ok(port) = text.trim().parse::<u16>() {
+                return port;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bridge port file never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}

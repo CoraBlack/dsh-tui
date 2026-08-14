@@ -6,38 +6,15 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, MockSpec};
+use common::{
+    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
+    wait_for_bridge_port, wrapper_root, MockSpec,
+};
 use dsh_client::{answer_approval, HarnessClient, InitOptions};
 use dsh_tui::{App, AppState};
 use serde_json::json;
-
-/// The wrapper root: crates/dsh-tui-bin/tests -> ../..
-fn wrapper_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn bridge_port_file() -> PathBuf {
-    wrapper_root().join("configs/.bridge-port")
-}
-
-async fn wait_for_bridge_port(timeout: Duration) -> u16 {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(text) = std::fs::read_to_string(bridge_port_file()) {
-            if let Ok(port) = text.trim().parse::<u16>() {
-                return port;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "bridge port file never appeared"
-        );
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
 
 #[tokio::test]
 async fn m2_bridge_approval_roundtrip() {
