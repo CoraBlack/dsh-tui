@@ -416,9 +416,21 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                                         // without this the SDK server would
                                         // create a NEW session for the next
                                         // prompt and the reply would never
-                                        // appear in this conversation.
-                                        let body =
-                                            json!({ "sessionId": selected.id }).to_string();
+                                        // appear in this conversation. The
+                                        // resumed agent needs the same
+                                        // provider/model route as fresh
+                                        // sessions — an empty route makes
+                                        // the agent-loop reject the turn
+                                        // with "has no provider/model".
+                                        let mut resume_body = json!({
+                                            "sessionId": selected.id,
+                                            "provider": args.provider,
+                                            "model": args.model,
+                                        });
+                                        if let Some(max_tokens) = args.max_tokens {
+                                            resume_body["maxTokens"] = json!(max_tokens);
+                                        }
+                                        let body = resume_body.to_string();
                                         match post_json(
                                             port,
                                             "/resume",

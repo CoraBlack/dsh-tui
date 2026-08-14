@@ -153,11 +153,57 @@ async fn t6_resume_survives_restart_and_follows_up() {
     let _ = std::fs::remove_file(bridge_port_file());
 }
 
+/// Consumes events until the follow-up user message is folded AND a
+/// turn/end for a turn numbered at least `min_turn` arrives. The restored
+/// log already ends with an older completed turn, so the fold's stale
+/// `last_turn_end_reason` cannot gate the wait; the turn number from the
+/// live events is the only reliable boundary. Returns the folded reason and
+/// the assistant message count after the new turn settled.
+async fn wait_for_followup_turn(
+    client: &mut HarnessClient,
+    app: &mut App,
+    min_turn: u64,
+) -> (Option<String>, usize) {
+    let mut saw_follow_up = false;
+    loop {
+        let Some(event) = client.next_event().await else {
+            panic!("event stream closed mid-turn");
+        };
+        let new_turn_ended = matches!(
+            &event,
+            dsh_client::ClientEvent::SessionEvent(n)
+                if n.event.kind == "turn/end"
+                    && n.event.data.get("turn").and_then(|v| v.as_u64()).unwrap_or(0) >= min_turn
+        );
+        app.apply_client_event(event);
+        let state = app.active_state().expect("active state");
+        if state
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.text.contains("follow up"))
+        {
+            saw_follow_up = true;
+        }
+        if saw_follow_up && new_turn_ended {
+            let state = app.active_state().expect("active state");
+            return (
+                state.last_turn_end_reason.clone(),
+                state
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "assistant")
+                    .count(),
+            );
+        }
+    }
+}
+
 /// The real TUI restore flow with MINTED session ids (the TUI spawns without
 /// a session id, so a restored session's id never equals the client's):
-/// list + read the log + `/resume`, then a follow-up prompt routed through
-/// the bridge must land in the RESTORED session's view — not in a fresh
-/// session the SDK server would create for the client's own id.
+/// list + read the log + `/resume` (with the provider/model route, exactly
+/// like the TUI), then a follow-up prompt routed through the bridge must
+/// land in the RESTORED session's view — not in a fresh session the SDK
+/// server would create for the client's own id.
 #[tokio::test]
 async fn t6_tui_restore_follows_up_on_the_restored_session() {
     let harness = harness_dir();
@@ -224,7 +270,9 @@ async fn t6_tui_restore_follows_up_on_the_restored_session() {
         app.mark_connected();
         let port = wait_for_bridge_port(Duration::from_secs(30)).await;
 
-        // TUI restore: list, read the log into the store, resume.
+        // TUI restore: list, read the log into the store, resume with the
+        // same provider/model route fresh sessions use (the resumed agent
+        // would otherwise have no route and every message would error).
         let listing = list_sessions(port, Duration::from_secs(10)).expect("list sessions");
         let restored = listing
             .sessions
@@ -236,7 +284,12 @@ async fn t6_tui_restore_follows_up_on_the_restored_session() {
             .expect("read session log");
         app.restore_session_log(&persisted_id, &log.events);
         assert_eq!(app.active_session.as_deref(), Some(persisted_id.as_str()));
-        let body = json!({ "sessionId": persisted_id }).to_string();
+        let body = json!({
+            "sessionId": persisted_id,
+            "provider": "deepseek-official",
+            "model": "deepseek-v4-flash",
+        })
+        .to_string();
         let (status, response) =
             post_json(port, "/resume", &body, Duration::from_secs(30)).expect("post /resume");
         assert_eq!(status, 200, "resume answered {status}: {response}");
@@ -248,29 +301,21 @@ async fn t6_tui_restore_follows_up_on_the_restored_session() {
         let (status, response) =
             post_json(port, "/prompt", &body, Duration::from_secs(10)).expect("post /prompt");
         assert_eq!(status, 200, "prompt answered {status}: {response}");
-        // The restored log already ends with a completed turn, so wait for
-        // the NEW turn: consume until the follow-up user message is folded
-        // and the following turn/end arrives.
-        let mut saw_follow_up = false;
-        loop {
-            let Some(event) = second.next_event().await else {
-                panic!("event stream closed mid-turn");
-            };
-            app.apply_client_event(event);
-            let state = app.active_state().expect("active state");
-            if state
-                .messages
-                .iter()
-                .any(|m| m.role == "user" && m.text.contains("follow up"))
-            {
-                saw_follow_up = true;
-            }
-            if saw_follow_up && state.last_turn_end_reason.as_deref() == Some("completed") {
-                break;
-            }
-        }
+        let (reason, assistant_count) = wait_for_followup_turn(&mut second, &mut app, 2).await;
 
-        // The follow-up turn must fold into the RESTORED session's view.
+        // The follow-up turn must complete AND produce its own reply in the
+        // RESTORED session's view (the restored log already contains one
+        // "mock answer" from the first turn, so count >= 2 proves the new
+        // turn streamed its own assistant message).
+        assert_eq!(
+            reason.as_deref(),
+            Some("completed"),
+            "follow-up turn must complete"
+        );
+        assert!(
+            assistant_count >= 2,
+            "follow-up must produce its own assistant reply; have {assistant_count}"
+        );
         let state = app.active_state().expect("active state");
         assert!(
             state
@@ -291,6 +336,93 @@ async fn t6_tui_restore_follows_up_on_the_restored_session() {
     })
     .await
     .expect("TUI restore scenario exceeded 240s");
+
+    let _ = mock.kill().await;
+    let _ = mock.wait().await;
+    let _ = std::fs::remove_dir_all(&session_root);
+    let _ = std::fs::remove_file(bridge_port_file());
+}
+
+/// The regression behind "message after restore errors": resuming WITHOUT
+/// the provider/model route creates an agent that cannot call the model —
+/// the resumed turn fails with "has no provider/model" and no reply ever
+/// streams. The TUI always sends the route; this pins why.
+#[tokio::test]
+async fn t6_resume_without_route_fails_the_resumed_turn() {
+    let harness = harness_dir();
+    if !harness_built(&harness) {
+        eprintln!(
+            "SKIP: runtime bin not found at {} — build the harness first",
+            common::runtime_bin(&harness).display()
+        );
+        return;
+    }
+
+    // Serialize against other runtime-spawning tests: every bridge publishes
+    // its port to the same configs/.bridge-port file.
+    let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
+
+    let (mut mock, mock_base_url) = spawn_mock_llm(&MockSpec {
+        sequence: "success".into(),
+        success_text: Some("mock answer".into()),
+        ..MockSpec::default()
+    })
+    .await;
+    let session_root = temp_session_root();
+
+    let config = wrapper_root().join("configs/tui.cordis.yml");
+    assert!(config.is_file(), "tui.cordis.yml missing at {config:?}");
+    let spec = dsh_client::discover_runtime(Some(&harness))
+        .expect("discover runtime")
+        .with_config(config);
+    let env = mock_env(&mock_base_url, &session_root);
+    let cwd = session_root.to_string_lossy().into_owned();
+
+    tokio::time::timeout(Duration::from_secs(240), async {
+        // First runtime: one completed turn, close so the session (with its
+        // request/header route) persists.
+        let mut first = spawn_runtime(&spec, &env, &cwd).await;
+        let mut app = App::new();
+        app.mark_connected();
+        let _ = first.prompt("first prompt").await.expect("prompt enqueue");
+        run_turn_to_completion(&mut first, &mut app).await;
+        first.close().await.expect("clean close");
+        drop(first);
+        let _ = std::fs::remove_file(bridge_port_file());
+
+        // Second runtime: resume with an EMPTY agentOptions body (no route).
+        let mut second = spawn_runtime(&spec, &env, &cwd).await;
+        let mut app = App::new();
+        app.mark_connected();
+        let port = wait_for_bridge_port(Duration::from_secs(30)).await;
+        let body = json!({ "sessionId": SESSION_ID }).to_string();
+        let (status, response) =
+            post_json(port, "/resume", &body, Duration::from_secs(30)).expect("post /resume");
+        assert_eq!(status, 200, "resume answered {status}: {response}");
+
+        let body = json!({ "sessionId": SESSION_ID, "text": "follow up" }).to_string();
+        let (status, response) =
+            post_json(port, "/prompt", &body, Duration::from_secs(10)).expect("post /prompt");
+        assert_eq!(status, 200, "prompt answered {status}: {response}");
+        let (reason, assistant_count) = wait_for_followup_turn(&mut second, &mut app, 2).await;
+
+        // The resumed turn must fail: no route means no model call, so no
+        // new assistant message and a non-completed turn end. (The second
+        // runtime never folds the persisted log, so 0 assistant messages.)
+        assert_ne!(
+            reason.as_deref(),
+            Some("completed"),
+            "empty route must not complete the turn"
+        );
+        assert_eq!(
+            assistant_count, 0,
+            "no route means no new reply; have {assistant_count}"
+        );
+
+        second.close().await.expect("clean close");
+    })
+    .await
+    .expect("route-less resume scenario exceeded 240s");
 
     let _ = mock.kill().await;
     let _ = mock.wait().await;
