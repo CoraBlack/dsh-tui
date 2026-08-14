@@ -112,7 +112,6 @@ async fn terminate(child: &mut Child, hard: bool) {
     let _ = hard;
     #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
         if let Some(pid) = child.id() {
             let sig = if hard { libc::SIGKILL } else { libc::SIGTERM };
             // Safety: pid is our own child; sig is a valid signal number.
@@ -122,7 +121,7 @@ async fn terminate(child: &mut Child, hard: bool) {
         }
         // After SIGKILL the next wait reaps; after SIGTERM the caller waits
         // and escalates.
-        let _ = std::hint::black_box(());
+        std::hint::black_box(());
     }
     #[cfg(windows)]
     {
