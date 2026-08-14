@@ -84,6 +84,14 @@
 | T7-3 | TUI 问题面板：选项列表、`j/k` 选择、`Enter` 提交、单/多选；与审批面板共存 | 视图快照 |
 | T7-4 | 集成测试：探针触发 `ctx.userQuestions.ask()` → 事件 → 面板 → 提交 → 答案回填 | 集成绿 |
 
+> **T7 完成（2026-08）**：ask-user 通道为 HTTP 轮询（无 session 事件，T6-0
+> 约束）：bridge 注册 `userQuestions` provider，`GET /questions` 暴露 pending、
+> `POST /answer-question` 解析；TUI 每 ~500ms 轮询，问题面板 j/k/空格/Enter
+> 单/多选提交；`m4_questions.rs` 用真实 `ask_user_question` 工具全链路验证。
+> 顺带修复 fold 的 `tool/result` 匹配（call id 在嵌套 tool-result block 上，
+> 不是结果消息 id）。
+
+
 ## T8 体验打磨
 
 | # | 任务 | 验收 |
