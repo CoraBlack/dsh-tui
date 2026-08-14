@@ -223,11 +223,11 @@ mod tests {
             state,
             "user/message",
             1,
-            json!({"message": {
+            json!({
                 "id": "u1", "role": "user",
                 "content": [{"type": "text", "text": "ping"}],
                 "source": {"kind": "user"}
-            }}),
+            }),
         );
         apply(
             state,
@@ -371,11 +371,11 @@ mod tests {
                 &mut state,
                 "user/message",
                 turn * 3 + 1,
-                json!({"message": {
+                json!({
                     "id": format!("u{turn}"), "role": "user",
                     "content": [{"type": "text", "text": format!("prompt {turn}")}],
                     "source": {"kind": "user"}
-                }}),
+                }),
             );
             apply(
                 &mut state,

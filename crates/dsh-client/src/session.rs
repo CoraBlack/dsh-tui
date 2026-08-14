@@ -15,9 +15,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use dsh_wire::types::{
-    AssistantChunkEventData, AssistantMessageEventData, ContentBlock, MessageLite, SessionEvent,
-    SessionStatus, StepEventData, StreamChunk, ToolCallEventData, ToolResultEventData,
-    TurnEndEventData, TurnStartEventData, UserMessageEventData,
+    AssistantChunkEventData, AssistantMessageEventData, ContentBlock, InboxSplicedEventData,
+    MessageLite, SessionEvent, SessionStatus, SessionTitleEventData, StepEventData, StreamChunk,
+    ToolCallEventData, ToolResultEventData, TurnEndEventData, TurnStartEventData,
+    UserMessageEventData,
 };
 
 /// Bounded raw-event window kept for replay and debugging.
@@ -122,6 +123,8 @@ pub struct SessionState {
     pub todos: Option<serde_json::Value>,
     /// Latest `request/header` payload (raw).
     pub last_request_header: Option<serde_json::Value>,
+    /// Latest `session/title` (declaration-merged by `dsh-session-title`).
+    pub session_title: Option<String>,
     /// First malformed known-event payload, if any.
     pub protocol_error: Option<String>,
     /// Bounded raw-event window, oldest first.
@@ -145,6 +148,7 @@ impl SessionState {
             approval_policy: None,
             todos: None,
             last_request_header: None,
+            session_title: None,
             protocol_error: None,
             event_window: VecDeque::new(),
             saw_unknown_required: false,
@@ -173,6 +177,8 @@ impl SessionState {
             "request/header" => self.apply_request_header(event),
             "request/context" => { /* log-only route metadata; not rendered */ }
             "approval/policy" => self.apply_approval_policy(event),
+            "agent/inbox/spliced" => self.apply_inbox_spliced(event),
+            "session/title" => self.apply_session_title(event),
             other => self.apply_unknown(event, other),
         }
     }
@@ -218,7 +224,7 @@ impl SessionState {
             self.record_protocol_error(event);
             return;
         };
-        let view = message_view(event.seq, &data.message);
+        let view = message_view(event.seq, &data);
         self.messages.push(view);
     }
 
@@ -305,6 +311,26 @@ impl SessionState {
         }
     }
 
+    /// `agent/inbox/spliced` is part of the known vocabulary (declaration-
+    /// merged by `dsh-agent`); the fold validates the payload and keeps the
+    /// log reconstructable but does not render pending-message bookkeeping.
+    fn apply_inbox_spliced(&mut self, event: &SessionEvent) {
+        let Ok(_data) = serde_json::from_value::<InboxSplicedEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+    }
+
+    /// `session/title` records the latest-wins title (used by the session
+    /// list in M3).
+    fn apply_session_title(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<SessionTitleEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        self.session_title = Some(data.title);
+    }
+
     fn apply_unknown(&mut self, event: &SessionEvent, kind: &str) {
         if event.ignorable == Some(true) {
             // Purely informational; skipping cannot affect reconstruction.
@@ -363,11 +389,11 @@ mod tests {
         event(
             "user/message",
             seq,
-            json!({"message": {
+            json!({
                 "id": id, "role": "user",
                 "content": [{"type": "text", "text": text}],
                 "source": {"kind": "user"}
-            }}),
+            }),
         )
     }
 
@@ -519,5 +545,86 @@ mod tests {
             state.event_window.back().unwrap().seq,
             EVENT_WINDOW_MAX as u64 + 49
         );
+    }
+
+    #[test]
+    fn plugin_merged_events_are_known_vocabulary() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "agent/inbox/spliced",
+            0,
+            json!({"target": "next-turn", "start": 0, "removedCount": 0, "inserted": []}),
+        ));
+        state.apply(&event(
+            "session/title",
+            1,
+            json!({"title": "ping", "messageSeqs": [2], "source": "fallback"}),
+        ));
+        assert!(
+            state.reconstruction_ok(),
+            "merged events must not refuse reconstruction"
+        );
+        assert!(state.protocol_error.is_none());
+        assert_eq!(state.session_title.as_deref(), Some("ping"));
+    }
+
+    #[test]
+    fn full_real_vocabulary_folds_cleanly() {
+        // The exact event sequence a real one-prompt turn produces (collected
+        // from a live run against the scripted mock): nothing may be flagged
+        // unknown-required or malformed.
+        let mut state = SessionState::new("s1".into());
+        let sequence = [
+            ("turn/start", json!({"turn": 1})),
+            (
+                "agent/inbox/spliced",
+                json!({"target": "next-turn", "start": 0, "removedCount": 0, "inserted": []}),
+            ),
+            (
+                "user/message",
+                json!({
+                    "id": "u1", "role": "user",
+                    "content": [{"type": "text", "text": "ping"}],
+                    "source": {"kind": "user"}
+                }),
+            ),
+            ("step/start", json!({"turn": 1, "step": 1})),
+            ("request/header", json!({"header": {}, "reason": "turn"})),
+            ("request/context", json!({"route": "deepseek-official"})),
+            (
+                "assistant/chunk",
+                json!({"turn": 1, "step": 1, "chunk": {"type": "text-delta", "index": 0, "text": "hel"}}),
+            ),
+            (
+                "assistant/message",
+                json!({"turn": 1, "step": 1, "message": {
+                    "id": "a1", "role": "assistant",
+                    "content": [{"type": "text", "text": "hello"}],
+                    "source": {"kind": "model", "provider": "p", "model": "m"}
+                }}),
+            ),
+            ("step/end", json!({"turn": 1, "step": 1})),
+            ("turn/end", json!({"turn": 1, "reason": "success"})),
+            (
+                "session/title",
+                json!({"title": "ping", "messageSeqs": [2], "source": "fallback"}),
+            ),
+        ];
+        for (seq, (kind, data)) in sequence.into_iter().enumerate() {
+            state.apply(&event(kind, seq as u64, data));
+        }
+        assert!(
+            state.reconstruction_ok(),
+            "full vocabulary must reconstruct"
+        );
+        assert!(
+            state.protocol_error.is_none(),
+            "no payload may be malformed"
+        );
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].role, "user");
+        assert_eq!(state.messages[0].text, "ping");
+        assert_eq!(state.messages[1].text, "hello");
+        assert_eq!(state.last_turn_end_reason.as_deref(), Some("success"));
     }
 }

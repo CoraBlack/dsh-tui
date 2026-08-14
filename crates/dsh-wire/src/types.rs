@@ -391,12 +391,42 @@ pub struct StepEventData {
     pub step: u64,
 }
 
-/// `user/message` event payload (`UserMessage`).
+/// `user/message` event payload: the flat user message itself (`UserMessage`
+/// from `dsh-llm` — `{ id, role, content, source }`, NOT wrapped in a
+/// `message` field; the wrapper shape only exists on `assistant/message`).
+pub type UserMessageEventData = MessageLite;
+
+/// `agent/inbox/spliced` event payload (declaration-merged by `dsh-agent`):
+/// one mutation of the agent's durable pending-message lists. Known to the
+/// fold so the session vocabulary stays complete; not rendered directly.
 #[derive(Debug, Clone, Deserialize)]
-pub struct UserMessageEventData {
-    pub message: MessageLite,
+pub struct InboxSplicedEventData {
+    /// Which pending list was spliced (`next-turn` | `next-step`).
+    pub target: String,
+    /// Index where the splice began.
+    pub start: u64,
+    #[serde(default, rename = "removedCount")]
+    pub removed_count: Option<u64>,
+    /// The messages inserted by the splice.
     #[serde(default)]
-    pub source: Option<String>,
+    pub inserted: Vec<MessageLite>,
+    /// `canceled` when the splice cancelled pending work.
+    #[serde(default)]
+    pub outcome: Option<String>,
+}
+
+/// `session/title` event payload (declaration-merged by `dsh-session-title`):
+/// latest-wins title snapshot; log-only, never on the model surface.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionTitleEventData {
+    /// Normalized non-empty title text.
+    pub title: String,
+    #[serde(default, rename = "messageSeqs")]
+    pub message_seqs: Vec<u64>,
+    /// Title origin (`fallback` | provider id | `user`); raw because the
+    /// union is merge-extensible.
+    #[serde(default)]
+    pub source: Value,
 }
 
 /// `session/cancel` params (M2 wire extension): cancel the addressed agent's
@@ -480,13 +510,30 @@ mod tests {
             "type": "user/message",
             "seq": 0,
             "time": 1,
-            "data": { "message": { "id": "m1", "role": "user", "content": [{"type": "text", "text": "hi"}], "source": {"kind": "user"} } },
+            "data": { "id": "m1", "role": "user", "content": [{"type": "text", "text": "hi"}], "source": {"kind": "user"} },
             "surfaceOp": "append",
             "sourceEventSeqs": []
         });
         let ev: SessionEvent = serde_json::from_value(raw).unwrap();
         assert!(matches!(ev.surface_op, Some(SurfaceOp::Append)));
         assert_eq!(ev.source_event_seqs, Some(vec![]));
+    }
+
+    #[test]
+    fn user_message_payload_is_flat() {
+        // The real `user/message` data is the message itself, NOT wrapped in
+        // a `message` field (that wrapper only exists on assistant/message).
+        let raw = serde_json::json!({
+            "id": "u1", "role": "user",
+            "content": [{"type": "text", "text": "ping"}],
+            "source": {"kind": "user"}
+        });
+        let data: UserMessageEventData = serde_json::from_value(raw).unwrap();
+        assert_eq!(data.id, "u1");
+        assert_eq!(data.text(), "ping");
+        // The old (wrong) nested shape must not parse as the flat type.
+        let nested = serde_json::json!({ "message": { "id": "u1", "role": "user", "content": [], "source": {"kind": "user"} } });
+        assert!(serde_json::from_value::<UserMessageEventData>(nested).is_err());
     }
 
     #[test]
