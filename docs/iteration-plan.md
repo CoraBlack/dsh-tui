@@ -1,0 +1,82 @@
+# 迭代计划（审批已完成后）
+
+> 2026-08 定稿。约束：**不修改 vender 源码**；复用已验证的插件桥通道（relative
+> 组合 + `session.append` 事件广播 + HTTP loopback 应答，见
+> [plugin-bridge-evaluation.md](plugin-bridge-evaluation.md)）。
+> 纪律：小任务拆分、每任务一次提交、提交前 `cargo test` 绿、日志进 `.logs/`、
+> 命令带超时、不使用 kill。
+
+## 总览
+
+| 阶段 | 内容 | 子任务数 | 依赖 |
+|---|---|---|---|
+| T5 | 运行中取消（bridge `/cancel` + Ctrl+C 语义） | 3 | 桥通道（已就绪） |
+| T6 | 会话管理（list / read / resume + 视图） | 6 | T5（同组合） |
+| T7 | 提问桥（ask-user） | 4 | T6 |
+| T8 | 体验打磨（工具卡片 / reasoning 折叠 / 命令面板 / 主题 / 鼠标 / Esc） | 7 | 任意 |
+| T9 | 质量与分发（fixtures / CI / release / 文档） | 4 | 全部 |
+| 收尾 | 端到端验收清单更新 | 1 | 全部 |
+
+## T5 运行中取消
+
+| # | 任务 | 验收 |
+|---|---|---|
+| T5-1 | bridge 加 `POST /cancel {sessionId}`：按 `ctx.agents.roots()` 匹配 session → `agent.cancel({ kind: 'user' })`（ACP 桥同款公开 API）→ 200；无匹配 404。移除 `/trigger` 探针 | 组合冒烟：curl 触发取消后 `turn/end reason: cancelled` 出现在事件流 |
+| T5-2 | TUI Ctrl+C 语义：`Running` 且未取消过 → 先 `POST /cancel`（bridge 端口来自最近审批事件或新 `tui/bridge-ready` 广播；无 bridge 组合时直接退出）；已取消过/空闲 → 退出。fold 以 `turn/end reason` 识别取消 | 单测（键位/状态）+ 集成 |
+| T5-3 | 集成测试 `tests/m2_cancel.rs`：真实运行时 + mock `slow_success`（turn 挂起）→ prompt → `POST /cancel` → 断言 cancelled 结算 → 同一客户端继续新 prompt 成功 | 集成绿 |
+
+> 端口发现：审批事件已携带 port；取消场景可能先于任何审批发生——bridge 需在
+> `session/created` 时对每个新 session append `tui/bridge-ready {port}`（T5-2 一并做）。
+
+## T6 会话管理
+
+| # | 任务 | 验收 |
+|---|---|---|
+| T6-0 | **resume 衔接 POC**：读 `sdk/server` 的 `createSession` 对已存在/已持久化 sessionId 的行为，决定路径 A（SDK prompt 复用）或路径 B（bridge `POST /resume` + `agent.followup`）。结论记入本文件 | 源码依据 + 实测记录 |
+| T6-1 | 组合装配 `dsh-session-query-sqlite`（relative 引用）+ `dsh-session-title`（fallback，无 LLM 标题）+ `dsh-session-query` 服务；验证 `ctx.sessionQuery.listSessions()` 可用 | 组合冒烟 |
+| T6-2 | bridge 端点：`GET /sessions`（`listSessions()` + `readTitleSnapshots()`，newest-first）、`GET /session/{id}`（`readSession()` 原始日志）、`POST /resume {sessionId, cwd?}`（`ctx.agents.resume()`，路径 B 时含 followup） | 冒烟：三个端点返回合法 JSON |
+| T6-3 | dsh-wire 镜像 `tui/session-list` 等广播事件（若 T6-2 走事件而非 HTTP 响应；默认 HTTP 请求-响应，无需新事件） | 视 T6-2 结论 |
+| T6-4 | TUI 会话列表视图：`Ctrl+R` 切换列表/对话；`j/k` 导航、`Enter` 恢复、`n` 新建；恢复 = `GET /session/{id}` → 事件列表经 `SessionState::fold` 回放 → 设为活动会话；状态栏显示恢复中 | 视图快照 + App 单测 |
+| T6-5 | 多会话：`SessionStore` 已支持路由；TUI 维护会话表（本地新建 + bridge 列表），切换 active_session | App 单测 |
+| T6-6 | 集成测试 `tests/m3_sessions.rs`：新会话 → 退出 → 重启 → 列表含旧会话 → 恢复 → 历史逐事件一致 | 集成绿 |
+
+## T7 提问桥（ask-user）
+
+| # | 任务 | 验收 |
+|---|---|---|
+| T7-1 | 读 `dsh-user-questions` provider 签名（`registerProvider` / `ask` 形状），bridge 注册 provider → `tui/question-request` append（表单：id/question/options/multiSelect/intent）+ `POST /answer-question` 回填 | 源码依据 + 冒烟 |
+| T7-2 | dsh-wire 镜像 `tui/question-request` + fold `pending_questions`（稳定序） | 单测 |
+| T7-3 | TUI 问题面板：选项列表、`j/k` 选择、`Enter` 提交、单/多选；与审批面板共存 | 视图快照 |
+| T7-4 | 集成测试：探针触发 `ctx.userQuestions.ask()` → 事件 → 面板 → 提交 → 答案回填 | 集成绿 |
+
+## T8 体验打磨
+
+| # | 任务 | 验收 |
+|---|---|---|
+| T8-1 | 工具卡片：`tool/call`+`tool/result` 折叠为卡片（名称/参数摘要/结果预览/耗时），`Enter` 展开 | 视图快照 |
+| T8-2 | reasoning 折叠：默认一行摘要，`Tab` 展开（流式时预览） | 视图快照 |
+| T8-3 | 命令面板：`/` 前缀（新建会话、帮助；策略切换需 bridge `POST /policy`——先做 UI 骨架 + 前两项） | 快照 + 集成 |
+| T8-4 | Esc 忽略审批：面板隐藏该项（pending 保留，seam 侧 turn 结束自然 cancelled） | 单测 |
+| T8-5 | 主题：深浅色（终端配色查询）、256/truecolor 降级、`NO_COLOR` | 手动 + 快照 |
+| T8-6 | 鼠标（可选）：滚动、点击卡片 | 手动 |
+| T8-7 | 性能：>10k 事件滚动流畅（窗口化 + measure 缓存）；流式 60fps | 基准记录 |
+
+## T9 质量与分发
+
+| # | 任务 | 验收 |
+|---|---|---|
+| T9-1 | fixtures 一致性：真实会话 JSONL 采样（用户会话/集成测试产物）进 fold 测试，固化来源 | 测试绿 |
+| T9-2 | CI：GitHub Actions（cargo test/clippy/fmt；harness 构建步骤、mock 场景、沙箱适配说明） | CI 绿 |
+| T9-3 | release 构建 + 运行时定位文档（`DSH_RUNTIME_DIR` 契约、`--config` 默认指向 wrapper 组合） | release 冒烟 |
+| T9-4 | 文档终稿：README 功能状态、`docs/feature-status.md`、键位手册、故障排查 | 评审 |
+
+## 收尾
+
+- 端到端验收清单：冷启动对话、流式渲染、审批 y/n、运行中取消、会话恢复、提问、无 bridge 组合降级（TUI 仍可用）、真实 key 冒烟。
+
+## 关键风险 / 验证点
+
+1. **resume 衔接（T6-0）**：决定 SDK prompt 复用 vs bridge resume+followup——影响 T6-2/6-4/6-5 设计。
+2. **userQuestions provider 签名（T7-1）**：以源码为准，桥接形状可能需调整。
+3. **Ctrl+C 取消的端口发现（T5-2）**：无审批先例时需要 `tui/bridge-ready` 广播兜底。
+4. **无 bridge 组合**：TUI 必须可降级（取消退化为关闭、审批面板不出现、会话列表隐藏）——各集成测试含降级断言。
