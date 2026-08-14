@@ -66,7 +66,7 @@ impl SessionListView {
 }
 
 fn session_item(index: usize, session: &SessionSummary) -> ListItem<'static> {
-    let title = session.title.as_deref().unwrap_or("(no title)").to_string();
+    let title = crate::sanitize::sanitize(session.title.as_deref().unwrap_or("(no title)"));
     let short: String = session.id.chars().take(16).collect();
     let line = Line::from(vec![
         Span::styled(format!(" {index} "), Style::default().fg(Color::DarkGray)),

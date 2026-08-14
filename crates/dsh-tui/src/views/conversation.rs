@@ -175,19 +175,22 @@ impl ConversationView {
             if self.expanded_reasoning.contains(&message.id) {
                 for reasoning_line in message.reasoning.lines() {
                     lines.push(Line::from(Span::styled(
-                        reasoning_line.to_string(),
+                        crate::sanitize::sanitize(reasoning_line),
                         Style::default().fg(theme.color(Role::Dim)),
                     )));
                 }
             } else {
-                let summary: String = message
-                    .reasoning
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(80)
-                    .collect();
+                let summary: String = crate::sanitize::sanitize(
+                    message
+                        .reasoning
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect::<String>()
+                        .as_str(),
+                );
                 lines.push(Line::from(Span::styled(
                     format!("   ⟳ {summary}  (Tab to expand)"),
                     Style::default().fg(theme.color(Role::Dim)),
@@ -195,7 +198,7 @@ impl ConversationView {
             }
         }
         for text_line in message.text.lines() {
-            lines.push(Line::from(Span::raw(text_line.to_string())));
+            lines.push(Line::from(Span::raw(crate::sanitize::sanitize(text_line))));
         }
         lines
     }
@@ -214,19 +217,22 @@ fn streaming_lines(stream: &StreamingState, theme: &crate::theme::ThemeCtx) -> V
     if !stream.reasoning.is_empty() {
         for reasoning_line in stream.reasoning.lines() {
             lines.push(Line::from(Span::styled(
-                reasoning_line.to_string(),
+                crate::sanitize::sanitize(reasoning_line),
                 Style::default().fg(theme.color(Role::Dim)),
             )));
         }
     }
     for text_line in stream.text.lines() {
-        lines.push(Line::from(Span::raw(text_line.to_string())));
+        lines.push(Line::from(Span::raw(crate::sanitize::sanitize(text_line))));
     }
     lines
 }
 
+/// Maximum expanded tool-result lines before an overflow note.
+const TOOL_RESULT_MAX_LINES: usize = 25;
+
 /// Tool card lines: a one-line summary (name + first result line) that
-/// expands with Enter to show arguments and the full result.
+/// expands with Enter to show arguments and the result (capped).
 fn tool_card_lines(
     call: &ToolCallView,
     expanded: bool,
@@ -234,19 +240,23 @@ fn tool_card_lines(
 ) -> Vec<Line<'static>> {
     use crate::theme::Role;
     let result = call.result_text.as_deref().unwrap_or("");
-    let summary_snippet: String = result
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(80)
-        .collect();
-    let args_snippet: String = call.arguments.chars().take(60).collect();
+    let summary_snippet: String = crate::sanitize::sanitize(
+        result
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .as_str(),
+    );
+    let args_snippet: String =
+        crate::sanitize::sanitize(call.arguments.chars().take(60).collect::<String>().as_str());
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled(
         format!(
             "{TOOL_TAG} {} {} {}",
-            call.name,
+            crate::sanitize::sanitize(&call.name),
             if expanded { "▼" } else { "▶" },
             summary_snippet
         ),
@@ -261,9 +271,17 @@ fn tool_card_lines(
                 Style::default().fg(theme.color(Role::Dim)),
             )));
         }
-        for result_line in result.lines() {
+        let result_lines: Vec<&str> = result.lines().collect();
+        let shown = result_lines.len().min(TOOL_RESULT_MAX_LINES);
+        for result_line in &result_lines[..shown] {
             lines.push(Line::from(Span::styled(
-                format!("   {result_line}"),
+                format!("   {}", crate::sanitize::sanitize(result_line)),
+                Style::default().fg(theme.color(Role::Dim)),
+            )));
+        }
+        if result_lines.len() > shown {
+            lines.push(Line::from(Span::styled(
+                format!("   … {} more lines", result_lines.len() - shown),
                 Style::default().fg(theme.color(Role::Dim)),
             )));
         }
@@ -542,6 +560,32 @@ mod tests {
         let expanded = buffer_lines(&buf).join("\n");
         assert!(expanded.contains("second line"), "{expanded:?}");
         assert!(!expanded.contains("Tab to expand"), "{expanded:?}");
+    }
+
+    #[test]
+    fn ansi_and_control_chars_are_sanitized_at_the_render_boundary() {
+        let mut state = SessionState::new("s1".into());
+        apply(&mut state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            &mut state,
+            "assistant/message",
+            1,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "a1", "role": "assistant",
+                "content": [{"type": "text", "text": "\x1b[31mred\x1b[0m \rplain"}],
+                "source": {"kind": "model", "provider": "p", "model": "m"}
+            }}),
+        );
+        let lines = render(Some(&state), 80, 24).join("\n");
+        assert!(lines.contains("red plain"), "{lines:?}");
+        assert!(
+            !lines.contains('\u{1b}'),
+            "escape must not reach the buffer"
+        );
+        assert!(
+            !lines.contains('\r'),
+            "carriage return must not reach the buffer"
+        );
     }
 
     #[test]

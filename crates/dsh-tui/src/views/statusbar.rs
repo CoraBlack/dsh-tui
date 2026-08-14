@@ -76,7 +76,7 @@ fn status_spans(app: &App) -> Vec<Span<'static>> {
     }
     if let Some(message) = &app.message {
         spans.push(Span::styled(
-            format!(" {} ", truncate(message, 40)),
+            format!(" {} ", crate::sanitize::sanitize(&truncate(message, 40))),
             Style::default().fg(theme.color(Role::Selected)),
         ));
     }

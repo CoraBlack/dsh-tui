@@ -8,12 +8,14 @@
 pub mod app;
 pub mod commands;
 pub mod keys;
+pub mod sanitize;
 pub mod theme;
 pub mod views;
 
 pub use app::{App, AppState, InterruptAction, LoopEvent};
 pub use commands::{parse_command, suggest, Command, COMMAND_LINES};
 pub use keys::{map_event, map_key, Action};
+pub use sanitize::sanitize;
 pub use theme::{resolve, Role, ThemeCtx, ThemeMode};
 
 pub const NAME: &str = "dsh-tui";

@@ -130,14 +130,17 @@ impl QuestionPanelView {
         for (q_index, question) in pending.questions.iter().enumerate() {
             let marker = if q_index == self.cursor.0 { "▶" } else { " " };
             lines.push(Line::from(Span::styled(
-                format!(" {marker} {}", question.question),
+                format!(
+                    " {marker} {}",
+                    crate::sanitize::sanitize(&question.question)
+                ),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             )));
             if let Some(detail) = &question.detail {
                 lines.push(Line::from(Span::styled(
-                    format!("   {detail}"),
+                    format!("   {}", crate::sanitize::sanitize(detail)),
                     Style::default().fg(Color::DarkGray),
                 )));
             }
@@ -157,7 +160,7 @@ impl QuestionPanelView {
                 lines.push(Line::from(Span::styled(
                     format!(
                         "   {check} {}{}",
-                        option.label,
+                        crate::sanitize::sanitize(&option.label),
                         if cursor { " ◀" } else { "" }
                     ),
                     style,

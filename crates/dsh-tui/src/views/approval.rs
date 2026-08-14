@@ -27,13 +27,16 @@ impl ApprovalPanel {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("approve {}? ", approval.tool_name),
+                    format!(
+                        "approve {}? ",
+                        crate::sanitize::sanitize(&approval.tool_name)
+                    ),
                     Style::default().fg(Color::Yellow),
                 ),
             ];
             if let Some(reason) = &approval.reason {
                 spans.push(Span::styled(
-                    reason.clone(),
+                    crate::sanitize::sanitize(reason),
                     Style::default().fg(Color::DarkGray),
                 ));
             }
