@@ -15,10 +15,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use dsh_wire::types::{
-    AssistantChunkEventData, AssistantMessageEventData, ContentBlock, InboxSplicedEventData,
-    MessageLite, SessionEvent, SessionStatus, SessionTitleEventData, StepEventData, StreamChunk,
-    ToolCallEventData, ToolResultEventData, TuiApprovalRequestEventData, TurnEndEventData,
-    TurnStartEventData, UserMessageEventData,
+    ApprovalAskedEventData, ApprovalDecidedEventData, AssistantChunkEventData,
+    AssistantMessageEventData, ContentBlock, InboxSplicedEventData, MessageLite, SessionEvent,
+    SessionStatus, SessionTitleEventData, StepEventData, StreamChunk, ToolCallEventData,
+    ToolResultEventData, TuiApprovalRequestEventData, TurnEndEventData, TurnStartEventData,
+    UserMessageEventData,
 };
 
 /// Bounded raw-event window kept for replay and debugging.
@@ -142,6 +143,8 @@ pub struct SessionState {
     pub pending_approvals: HashMap<String, TuiApprovalRequestView>,
     /// Interaction ids in arrival order (HashMap values have no stable order).
     pending_approval_order: Vec<String>,
+    /// Decided approval outcomes by request id (log-only audit echo).
+    pub approval_decisions: HashMap<String, String>,
     /// First malformed known-event payload, if any.
     pub protocol_error: Option<String>,
     /// Bounded raw-event window, oldest first.
@@ -168,6 +171,7 @@ impl SessionState {
             session_title: None,
             pending_approvals: HashMap::new(),
             pending_approval_order: Vec::new(),
+            approval_decisions: HashMap::new(),
             protocol_error: None,
             event_window: VecDeque::new(),
             saw_unknown_required: false,
@@ -196,6 +200,8 @@ impl SessionState {
             "request/header" => self.apply_request_header(event),
             "request/context" => { /* log-only route metadata; not rendered */ }
             "approval/policy" => self.apply_approval_policy(event),
+            "approval/asked" => self.apply_approval_asked(event),
+            "approval/decided" => self.apply_approval_decided(event),
             "agent/inbox/spliced" => self.apply_inbox_spliced(event),
             "session/title" => self.apply_session_title(event),
             "tui/approval-request" => self.apply_tui_approval_request(event),
@@ -343,6 +349,24 @@ impl SessionState {
             self.record_protocol_error(event);
             return;
         };
+    }
+
+    /// `approval/asked` is log-only audit; known vocabulary, not rendered.
+    fn apply_approval_asked(&mut self, event: &SessionEvent) {
+        let Ok(_data) = serde_json::from_value::<ApprovalAskedEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+    }
+
+    /// `approval/decided` echoes the outcome by request id (audit).
+    fn apply_approval_decided(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<ApprovalDecidedEventData>(event.data.clone())
+        else {
+            self.record_protocol_error(event);
+            return;
+        };
+        self.approval_decisions.insert(data.id, data.outcome);
     }
 
     /// `session/title` records the latest-wins title (used by the session
@@ -667,6 +691,27 @@ mod tests {
         ));
         assert_eq!(state.pending_approvals.len(), 1);
         assert_eq!(state.pending_approvals["tui-abc"].tool_name, "fs");
+    }
+
+    #[test]
+    fn approval_audit_events_are_known_vocabulary() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "approval/asked",
+            0,
+            json!({"id": "a1", "toolName": "bash", "callId": "c1", "reason": "escalate"}),
+        ));
+        state.apply(&event(
+            "approval/decided",
+            1,
+            json!({"id": "a1", "outcome": "allowed-once"}),
+        ));
+        assert!(state.reconstruction_ok());
+        assert!(state.protocol_error.is_none());
+        assert_eq!(
+            state.approval_decisions.get("a1").map(String::as_str),
+            Some("allowed-once")
+        );
     }
 
     #[test]

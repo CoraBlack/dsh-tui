@@ -413,6 +413,26 @@ pub struct StepEventData {
 /// `message` field; the wrapper shape only exists on `assistant/message`).
 pub type UserMessageEventData = MessageLite;
 
+/// `approval/asked` event payload (declaration-merged by `dsh-user-approval`):
+/// one approval request was presented to the answerers. Log-only audit.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApprovalAskedEventData {
+    pub id: String,
+    #[serde(rename = "toolName")]
+    pub tool_name: String,
+    #[serde(rename = "callId")]
+    pub call_id: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// `approval/decided` event payload (declaration-merged by `dsh-user-approval`):
+/// the request's outcome. Log-only audit; the model sees only the tool result.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApprovalDecidedEventData {
+    pub id: String,
+    pub outcome: String,
+}
+
 /// `tui/approval-request` event payload (wrapper-owned `tui-bridge` plugin,
 /// not part of the vendored vocabulary): the runtime needs a human decision
 /// on one approval request. The TUI answers over loopback HTTP at `port`.
