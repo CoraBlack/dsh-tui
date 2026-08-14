@@ -308,7 +308,11 @@ mod tests {
             "wide chars count as 2 columns"
         );
         assert_eq!(truncate_width("x", 1), "x", "fits exactly, no truncation");
-        assert_eq!(truncate_width("xy", 1), "…", "nothing but the ellipsis fits");
+        assert_eq!(
+            truncate_width("xy", 1),
+            "…",
+            "nothing but the ellipsis fits"
+        );
     }
 
     #[test]
