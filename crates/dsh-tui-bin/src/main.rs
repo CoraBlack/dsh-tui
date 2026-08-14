@@ -288,7 +288,10 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
         Terminal::new(backend).map_err(|e| ClientError::Launch(format!("terminal: {e}")))?;
 
     // Terminal events arrive on a dedicated thread; the loop never blocks on
-    // input while protocol events stream.
+    // input while protocol events stream. Mouse capture enables wheel
+    // scrolling over the conversation.
+    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
+        .map_err(|e| ClientError::Launch(format!("mouse capture: {e}")))?;
     let (term_tx, mut term_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         while let Ok(event) = crossterm::event::read() {
@@ -514,6 +517,7 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
 
     // Cleanup: leave the alternate screen, then dispose the runtime.
     disable_raw_mode().ok();
+    crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture).ok();
     execute!(std::io::stdout(), LeaveAlternateScreen).ok();
     let _ = client.close().await;
     result
@@ -831,6 +835,21 @@ fn handle_terminal_event(
             TermResult::Continue
         }
         Action::None => {
+            // Mouse wheel scrolls the conversation (click-to-expand cards is
+            // out of scope for the optional mouse pass).
+            if let TermEvent::Mouse(mouse) = event {
+                match mouse.kind {
+                    crossterm::event::MouseEventKind::ScrollUp => {
+                        conversation.scroll_up(3);
+                        return TermResult::Continue;
+                    }
+                    crossterm::event::MouseEventKind::ScrollDown => {
+                        conversation.scroll_down(3);
+                        return TermResult::Continue;
+                    }
+                    _ => {}
+                }
+            }
             // Ctrl+C also arrives as a key event on some terminals; route it
             // through the same interrupt path even though the key map
             // classifies it as unbound here.
