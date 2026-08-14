@@ -413,6 +413,29 @@ pub struct StepEventData {
 /// `message` field; the wrapper shape only exists on `assistant/message`).
 pub type UserMessageEventData = MessageLite;
 
+/// `tui/approval-request` event payload (wrapper-owned `tui-bridge` plugin,
+/// not part of the vendored vocabulary): the runtime needs a human decision
+/// on one approval request. The TUI answers over loopback HTTP at `port`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TuiApprovalRequestEventData {
+    /// Bridge-minted correlation id for the HTTP answer.
+    #[serde(rename = "interactionId")]
+    pub interaction_id: String,
+    /// The bridge's loopback answer port.
+    pub port: u16,
+    /// Session whose agent raised the request.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// The tool the question is about.
+    #[serde(rename = "toolName")]
+    pub tool_name: String,
+    /// The exact tool call being decided, when the asker has one.
+    #[serde(rename = "callId")]
+    pub call_id: Option<String>,
+    /// The asker's human-readable explanation.
+    pub reason: Option<String>,
+}
+
 /// `agent/inbox/spliced` event payload (declaration-merged by `dsh-agent`):
 /// one mutation of the agent's durable pending-message lists. Known to the
 /// fold so the session vocabulary stays complete; not rendered directly.

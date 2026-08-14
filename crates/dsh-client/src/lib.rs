@@ -18,5 +18,7 @@ pub mod session_store;
 pub use client::{ClientEvent, HarnessClient, InitOptions};
 pub use error::ClientError;
 pub use launcher::{discover_runtime, RuntimeSpec};
-pub use session::{MessageView, SessionState, StreamingState, ToolCallView};
+pub use session::{
+    MessageView, SessionState, StreamingState, ToolCallView, TuiApprovalRequestView,
+};
 pub use session_store::SessionStore;

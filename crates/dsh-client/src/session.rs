@@ -17,12 +17,24 @@ use std::collections::{HashMap, VecDeque};
 use dsh_wire::types::{
     AssistantChunkEventData, AssistantMessageEventData, ContentBlock, InboxSplicedEventData,
     MessageLite, SessionEvent, SessionStatus, SessionTitleEventData, StepEventData, StreamChunk,
-    ToolCallEventData, ToolResultEventData, TurnEndEventData, TurnStartEventData,
-    UserMessageEventData,
+    ToolCallEventData, ToolResultEventData, TuiApprovalRequestEventData, TurnEndEventData,
+    TurnStartEventData, UserMessageEventData,
 };
 
 /// Bounded raw-event window kept for replay and debugging.
 pub const EVENT_WINDOW_MAX: usize = 10_000;
+
+/// One approval request awaiting a human decision, as streamed by the
+/// wrapper `tui-bridge` plugin.
+#[derive(Debug, Clone)]
+pub struct TuiApprovalRequestView {
+    pub interaction_id: String,
+    /// The bridge's loopback answer port.
+    pub port: u16,
+    pub tool_name: String,
+    pub call_id: Option<String>,
+    pub reason: Option<String>,
+}
 
 /// One committed message on the model-visible surface, as rendered.
 #[derive(Debug, Clone)]
@@ -125,6 +137,9 @@ pub struct SessionState {
     pub last_request_header: Option<serde_json::Value>,
     /// Latest `session/title` (declaration-merged by `dsh-session-title`).
     pub session_title: Option<String>,
+    /// Approval requests streamed by the wrapper `tui-bridge` plugin, keyed
+    /// by interaction id, awaiting a human answer.
+    pub pending_approvals: HashMap<String, TuiApprovalRequestView>,
     /// First malformed known-event payload, if any.
     pub protocol_error: Option<String>,
     /// Bounded raw-event window, oldest first.
@@ -149,6 +164,7 @@ impl SessionState {
             todos: None,
             last_request_header: None,
             session_title: None,
+            pending_approvals: HashMap::new(),
             protocol_error: None,
             event_window: VecDeque::new(),
             saw_unknown_required: false,
@@ -179,6 +195,7 @@ impl SessionState {
             "approval/policy" => self.apply_approval_policy(event),
             "agent/inbox/spliced" => self.apply_inbox_spliced(event),
             "session/title" => self.apply_session_title(event),
+            "tui/approval-request" => self.apply_tui_approval_request(event),
             other => self.apply_unknown(event, other),
         }
     }
@@ -333,6 +350,26 @@ impl SessionState {
             return;
         };
         self.session_title = Some(data.title);
+    }
+
+    /// `tui/approval-request` (wrapper `tui-bridge`) registers a pending
+    /// approval awaiting the human; the UI answers over the bridge's port.
+    fn apply_tui_approval_request(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<TuiApprovalRequestEventData>(event.data.clone())
+        else {
+            self.record_protocol_error(event);
+            return;
+        };
+        self.pending_approvals.insert(
+            data.interaction_id.clone(),
+            TuiApprovalRequestView {
+                interaction_id: data.interaction_id,
+                port: data.port,
+                tool_name: data.tool_name,
+                call_id: data.call_id,
+                reason: data.reason,
+            },
+        );
     }
 
     fn apply_unknown(&mut self, event: &SessionEvent, kind: &str) {
@@ -563,6 +600,51 @@ mod tests {
         let mut state = SessionState::new("s1".into());
         state.apply(&event("approval/policy", 0, json!({"policy": "ask"})));
         assert_eq!(state.approval_policy.as_deref(), Some("ask"));
+    }
+
+    #[test]
+    fn tui_approval_request_is_known_vocabulary_and_recorded() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "tui/approval-request",
+            0,
+            json!({
+                "interactionId": "tui-abc",
+                "port": 49152,
+                "sessionId": "s1",
+                "toolName": "bash",
+                "callId": "call_1",
+                "reason": "escalate sandbox"
+            }),
+        ));
+        assert!(
+            state.reconstruction_ok(),
+            "bridge event must be known vocabulary"
+        );
+        assert!(state.protocol_error.is_none());
+        let pending = state
+            .pending_approvals
+            .get("tui-abc")
+            .expect("pending approval recorded");
+        assert_eq!(pending.port, 49152);
+        assert_eq!(pending.tool_name, "bash");
+        assert_eq!(pending.call_id.as_deref(), Some("call_1"));
+        assert_eq!(pending.reason.as_deref(), Some("escalate sandbox"));
+        // A second request for the same interaction replaces the first.
+        state.apply(&event(
+            "tui/approval-request",
+            1,
+            json!({
+                "interactionId": "tui-abc",
+                "port": 49153,
+                "sessionId": "s1",
+                "toolName": "fs",
+                "callId": null,
+                "reason": null
+            }),
+        ));
+        assert_eq!(state.pending_approvals.len(), 1);
+        assert_eq!(state.pending_approvals["tui-abc"].tool_name, "fs");
     }
 
     #[test]
