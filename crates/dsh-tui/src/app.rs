@@ -100,6 +100,28 @@ impl App {
         self.dirty = false;
     }
 
+    /// The active session's pending bridge approvals, in arrival order.
+    pub fn active_approvals(&self) -> Vec<dsh_client::TuiApprovalRequestView> {
+        self.active_state()
+            .map(|state| state.approvals_in_order())
+            .unwrap_or_default()
+    }
+
+    /// Removes one pending approval from the active session, returning it
+    /// for the caller to answer over the bridge.
+    pub fn take_approval(
+        &mut self,
+        interaction_id: &str,
+    ) -> Option<dsh_client::TuiApprovalRequestView> {
+        let session_id = self.active_session.clone()?;
+        let state = self.store.get_mut(&session_id)?;
+        let removed = state.take_approval(interaction_id);
+        if removed.is_some() {
+            self.dirty = true;
+        }
+        removed
+    }
+
     fn sync_active_session(&mut self) {
         if self.active_session.is_none() {
             self.active_session = self.store.ids().first().cloned();
@@ -237,5 +259,53 @@ mod tests {
         assert!(app.dirty);
         app.mark_clean();
         assert!(!app.dirty);
+    }
+
+    fn approval_notification(seq: u64) -> ClientEvent {
+        ClientEvent::SessionEvent(SessionEventNotification {
+            session_id: "s1".into(),
+            event: serde_json::from_value(json!({
+                "type": "tui/approval-request", "seq": seq, "time": seq,
+                "data": {
+                    "interactionId": "tui-1", "port": 49152, "sessionId": "s1",
+                    "toolName": "bash", "callId": null, "reason": "escalate"
+                }
+            }))
+            .unwrap(),
+        })
+    }
+
+    #[test]
+    fn approvals_surface_in_arrival_order_and_can_be_taken() {
+        let mut app = App::new();
+        app.apply_client_event(approval_notification(0));
+        app.apply_client_event(ClientEvent::SessionEvent(SessionEventNotification {
+            session_id: "s1".into(),
+            event: serde_json::from_value(json!({
+                "type": "tui/approval-request", "seq": 1, "time": 1,
+                "data": {
+                    "interactionId": "tui-2", "port": 49152, "sessionId": "s1",
+                    "toolName": "fs", "callId": null, "reason": null
+                }
+            }))
+            .unwrap(),
+        }));
+        let approvals = app.active_approvals();
+        assert_eq!(approvals.len(), 2);
+        assert_eq!(approvals[0].interaction_id, "tui-1");
+        assert_eq!(approvals[1].tool_name, "fs");
+
+        let taken = app.take_approval("tui-1").expect("taken approval");
+        assert_eq!(taken.port, 49152);
+        assert_eq!(app.active_approvals().len(), 1);
+        assert!(app.take_approval("ghost").is_none());
+    }
+
+    #[test]
+    fn approvals_do_not_break_reconstruction() {
+        let mut app = App::new();
+        app.apply_client_event(approval_notification(0));
+        assert!(app.active_state().unwrap().reconstruction_ok());
+        assert!(app.active_state().unwrap().protocol_error.is_none());
     }
 }

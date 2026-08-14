@@ -140,6 +140,8 @@ pub struct SessionState {
     /// Approval requests streamed by the wrapper `tui-bridge` plugin, keyed
     /// by interaction id, awaiting a human answer.
     pub pending_approvals: HashMap<String, TuiApprovalRequestView>,
+    /// Interaction ids in arrival order (HashMap values have no stable order).
+    pending_approval_order: Vec<String>,
     /// First malformed known-event payload, if any.
     pub protocol_error: Option<String>,
     /// Bounded raw-event window, oldest first.
@@ -165,6 +167,7 @@ impl SessionState {
             last_request_header: None,
             session_title: None,
             pending_approvals: HashMap::new(),
+            pending_approval_order: Vec::new(),
             protocol_error: None,
             event_window: VecDeque::new(),
             saw_unknown_required: false,
@@ -360,6 +363,10 @@ impl SessionState {
             self.record_protocol_error(event);
             return;
         };
+        if !self.pending_approvals.contains_key(&data.interaction_id) {
+            self.pending_approval_order
+                .push(data.interaction_id.clone());
+        }
         self.pending_approvals.insert(
             data.interaction_id.clone(),
             TuiApprovalRequestView {
@@ -370,6 +377,21 @@ impl SessionState {
                 reason: data.reason,
             },
         );
+    }
+
+    /// Pending approvals in arrival order.
+    pub fn approvals_in_order(&self) -> Vec<TuiApprovalRequestView> {
+        self.pending_approval_order
+            .iter()
+            .filter_map(|id| self.pending_approvals.get(id).cloned())
+            .collect()
+    }
+
+    /// Removes and returns one pending approval by interaction id.
+    pub fn take_approval(&mut self, interaction_id: &str) -> Option<TuiApprovalRequestView> {
+        self.pending_approval_order
+            .retain(|id| id != interaction_id);
+        self.pending_approvals.remove(interaction_id)
     }
 
     fn apply_unknown(&mut self, event: &SessionEvent, kind: &str) {
