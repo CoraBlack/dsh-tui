@@ -809,6 +809,15 @@ fn handle_terminal_event(
     session_list: &mut SessionListView,
     question_panel: &mut QuestionPanelView,
 ) -> TermResult {
+    // Only Press events carry intent: Windows terminals deliver a separate
+    // Release event per keypress (and Repeat while held), and handling all
+    // of them makes every key act twice — e.g. j/↓ moved the session list
+    // two rows per press.
+    if let TermEvent::Key(key) = event {
+        if key.kind != crossterm::event::KeyEventKind::Press {
+            return TermResult::Continue;
+        }
+    }
     // The session list overlay owns the keys while open.
     if app.session_list_open {
         if let TermEvent::Key(key) = event {
@@ -977,6 +986,65 @@ mod tests {
 
     fn key_event(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
         TermEvent::Key(crossterm::event::KeyEvent::new(code, modifiers))
+    }
+
+    fn release_event(code: KeyCode) -> TermEvent {
+        let mut key = crossterm::event::KeyEvent::new(code, KeyModifiers::NONE);
+        key.kind = crossterm::event::KeyEventKind::Release;
+        TermEvent::Key(key)
+    }
+
+    #[test]
+    fn release_events_do_not_move_the_session_list() {
+        let mut app = App::new();
+        app.mark_connected();
+        app.toggle_session_list();
+        let (mut input, mut conversation, mut session_list, mut question_panel) = empty_views();
+        // Two sessions; a Press moves once, its Release must not move again.
+        session_list.set_sessions(vec![
+            dsh_client::SessionSummary {
+                id: "s1".into(),
+                created_at: 0,
+                live: false,
+                persisted: true,
+                title: None,
+            },
+            dsh_client::SessionSummary {
+                id: "s2".into(),
+                created_at: 1,
+                live: false,
+                persisted: true,
+                title: None,
+            },
+        ]);
+        let press = handle_terminal_event(
+            &key_event(KeyCode::Char('j'), KeyModifiers::NONE),
+            &mut app,
+            &mut input,
+            &mut conversation,
+            &mut session_list,
+            &mut question_panel,
+        );
+        assert!(matches!(press, TermResult::Continue));
+        // One Press from index 0 moves exactly one row.
+        assert_eq!(
+            session_list.selected_session().map(|s| s.id.as_str()),
+            Some("s2")
+        );
+        let release = handle_terminal_event(
+            &release_event(KeyCode::Char('j')),
+            &mut app,
+            &mut input,
+            &mut conversation,
+            &mut session_list,
+            &mut question_panel,
+        );
+        assert!(matches!(release, TermResult::Continue));
+        assert_eq!(
+            session_list.selected_session().map(|s| s.id.as_str()),
+            Some("s2"),
+            "Release must not advance the selection (Windows sends both events)"
+        );
     }
 
     #[test]
