@@ -1,7 +1,10 @@
 // tui-bridge.mjs — wrapper-owned cordis plugin: routes approval requests to
 // the TUI over a loopback HTTP channel and streams them back as durable
-// session events. Composed by configs/tui.cordis.yml; no vendored source is
-// modified. POC stage: one terminal answerer, allow/reject only.
+// session events; cancels a live agent's active turn on demand. Composed by
+// configs/tui.cordis.yml; no vendored source is modified.
+// Endpoints: POST /answer {interactionId, decision} — resolve a pending
+// approval (allow|reject); POST /cancel {sessionId} — abort the live agent's
+// active turn ({kind:'user'} cancel cause).
 
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
@@ -9,7 +12,7 @@ import { writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'tui-bridge'
-export const inject = ['agents', 'approval']
+export const inject = ['agents']
 
 export async function apply(ctx) {
   // interactionId -> resolve(ApprovalOutcome)
@@ -19,7 +22,7 @@ export async function apply(ctx) {
     let body = ''
     req.on('data', (chunk) => { body += chunk })
     req.on('end', () => {
-      if (req.url === '/trigger' && req.method === 'POST') {
+      if (req.url === '/cancel' && req.method === 'POST') {
         void (async () => {
           try {
             const { sessionId } = JSON.parse(body)
@@ -29,13 +32,9 @@ export async function apply(ctx) {
               res.end('no live agent for session')
               return
             }
-            const outcome = await ctx.approval.request({
-              agent,
-              toolName: 'poc-probe',
-              reason: 'POC approval trigger',
-            })
+            agent.cancel({ kind: 'user' })
             res.writeHead(200)
-            res.end(`outcome=${outcome}`)
+            res.end('ok')
           } catch (error) {
             res.writeHead(500)
             res.end(error instanceof Error ? error.message : String(error))

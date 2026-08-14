@@ -48,6 +48,7 @@ async fn m1_streaming_turn_renders_reasoning_and_final_text() {
         sequence: "reasoning_success".into(),
         success_text: Some("final answer text".into()),
         reasoning_text: Some("inner monologue".into()),
+        ..MockSpec::default()
     })
     .await;
     let session_root = temp_session_root();

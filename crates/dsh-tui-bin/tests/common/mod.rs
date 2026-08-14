@@ -14,6 +14,12 @@ pub struct MockSpec {
     pub sequence: String,
     pub success_text: Option<String>,
     pub reasoning_text: Option<String>,
+    /// Tool name emitted by `tool_call_success`.
+    pub tool_name: Option<String>,
+    /// Raw JSON arguments emitted by `tool_call_success`.
+    pub tool_arguments: Option<String>,
+    /// Inter-chunk delay for `slow_success`, in milliseconds.
+    pub chunk_delay_ms: Option<u64>,
 }
 
 impl Default for MockSpec {
@@ -22,6 +28,9 @@ impl Default for MockSpec {
             sequence: "success".into(),
             success_text: None,
             reasoning_text: None,
+            tool_name: None,
+            tool_arguments: None,
+            chunk_delay_ms: None,
         }
     }
 }
@@ -70,6 +79,15 @@ pub async fn spawn_mock_llm(spec: &MockSpec) -> (tokio::process::Child, String) 
     }
     if let Some(text) = &spec.reasoning_text {
         args.extend(["--reasoning-text".to_string(), text.clone()]);
+    }
+    if let Some(name) = &spec.tool_name {
+        args.extend(["--tool-name".to_string(), name.clone()]);
+    }
+    if let Some(raw) = &spec.tool_arguments {
+        args.extend(["--tool-arguments".to_string(), raw.clone()]);
+    }
+    if let Some(ms) = spec.chunk_delay_ms {
+        args.extend(["--chunk-delay-ms".to_string(), ms.to_string()]);
     }
     let mut child = Command::new("node")
         .args(&args)

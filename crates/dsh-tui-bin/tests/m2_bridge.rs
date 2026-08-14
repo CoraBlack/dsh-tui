@@ -1,6 +1,8 @@
-//! M2 bridge end-to-end: the wrapper tui-bridge plugin streams an approval
-//! request as a durable session event; the TUI answers it over loopback HTTP;
-//! the seam records approval/decided. No vendored source is touched.
+//! M2 bridge end-to-end: the model calls `todo_write`; the tui-test-ask seam
+//! turns that call's pre-execute decision into a real approval request; the
+//! wrapper tui-bridge plugin streams it as a durable session event; the TUI
+//! answers it over loopback HTTP; the seam records approval/decided and the
+//! tool executes. No vendored source is touched.
 
 mod common;
 
@@ -8,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, MockSpec};
-use dsh_client::{answer_approval, post_json, HarnessClient, InitOptions};
+use dsh_client::{answer_approval, HarnessClient, InitOptions};
 use dsh_tui::{App, AppState};
 use serde_json::json;
 
@@ -49,9 +51,14 @@ async fn m2_bridge_approval_roundtrip() {
     }
     let _ = std::fs::remove_file(bridge_port_file());
 
+    // The model calls todo_write once; the tui-test-ask seam turns that into
+    // a real approval request (no probe endpoint involved).
     let (mut mock, mock_base_url) = spawn_mock_llm(&MockSpec {
-        sequence: "success".into(),
-        success_text: Some("mock done".into()),
+        sequence: "tool_call_success".into(),
+        tool_name: Some("todo_write".into()),
+        tool_arguments: Some(
+            json!({ "todos": [{ "content": "probe", "status": "pending" }] }).to_string(),
+        ),
         ..MockSpec::default()
     })
     .await;
@@ -62,7 +69,8 @@ async fn m2_bridge_approval_roundtrip() {
     let spec = dsh_client::discover_runtime(Some(&harness))
         .expect("discover runtime")
         .with_config(config);
-    let env = mock_env(&mock_base_url, &session_root);
+    let mut env = mock_env(&mock_base_url, &session_root);
+    env.push(("DSH_TEST_ASK_TOOL".into(), "todo_write".into()));
     let init = InitOptions {
         cwd: session_root.to_string_lossy().into_owned(),
         provider: "deepseek-official".into(),
@@ -80,14 +88,8 @@ async fn m2_bridge_approval_roundtrip() {
         app.mark_connected();
 
         // The bridge publishes its loopback port to configs/.bridge-port
-        // (POC mechanism); then POST /trigger drives the approval seam.
+        // (POC mechanism; T5-5 replaces it with a broadcast event).
         let port = wait_for_bridge_port(Duration::from_secs(30)).await;
-        let session_id = client.session_id().to_string();
-        let trigger_port = port;
-        let trigger = std::thread::spawn(move || {
-            let body = json!({ "sessionId": session_id }).to_string();
-            let _ = post_json(trigger_port, "/trigger", &body, Duration::from_secs(30));
-        });
 
         // Fold events until the bridge approval request surfaces.
         let approval = loop {
@@ -100,7 +102,7 @@ async fn m2_bridge_approval_roundtrip() {
                 break approvals.into_iter().next().expect("first approval");
             }
         };
-        assert_eq!(approval.tool_name, "poc-probe");
+        assert_eq!(approval.tool_name, "todo_write");
         assert_eq!(approval.port, port);
 
         // Answer allow over the bridge; the seam records the audit outcome.
@@ -141,7 +143,6 @@ async fn m2_bridge_approval_roundtrip() {
         );
         assert!(state.protocol_error.is_none());
 
-        let _ = trigger.join();
         client.close().await.expect("clean close");
     })
     .await

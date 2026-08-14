@@ -96,3 +96,8 @@
 
 - id: tui-bridge
   name: './tui-bridge.mjs'
+
+# Test seam (inert unless DSH_TEST_ASK_TOOL names a tool): turns that tool's
+# pre-execute decision into a real approval ask for integration tests.
+- id: tui-test-ask
+  name: './tui-test-ask.mjs'

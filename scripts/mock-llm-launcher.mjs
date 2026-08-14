@@ -9,6 +9,8 @@
 //
 // Usage: node scripts/mock-llm-launcher.mjs [--port N] [--api-key K]
 //        [--sequence a,b,c] [--repeat-last] [--seed N] [--success-text T]
+//        [--reasoning-text T] [--tool-name N] [--tool-arguments JSON]
+//        [--chunk-delay-ms N]
 
 import { startMockLlmServer } from '../vender/deepseek-harness/packages/test-support/llm-mock-server/lib/index.js'
 
@@ -27,6 +29,9 @@ const options = {
   randomSeed: argValue(argv, '--seed') === undefined ? undefined : Number(argValue(argv, '--seed')),
   ...(argValue(argv, '--success-text') === undefined ? {} : { successText: argValue(argv, '--success-text') }),
   ...(argValue(argv, '--reasoning-text') === undefined ? {} : { reasoningText: argValue(argv, '--reasoning-text') }),
+  ...(argValue(argv, '--tool-name') === undefined ? {} : { toolName: argValue(argv, '--tool-name') }),
+  ...(argValue(argv, '--tool-arguments') === undefined ? {} : { toolArguments: argValue(argv, '--tool-arguments') }),
+  ...(argValue(argv, '--chunk-delay-ms') === undefined ? {} : { chunkDelayMs: Number(argValue(argv, '--chunk-delay-ms')) }),
 }
 
 const server = await startMockLlmServer(options)
