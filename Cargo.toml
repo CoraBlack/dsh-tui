@@ -1,3 +1,13 @@
+[package]
+name = "dsh-tui"
+authors = ["Cora"]
+version = "0.0.1"
+readme = "README.md"
+repository = "https://github.com/CoraBlack/dsh-tui"
+description = "TUI client for deepseek-harness"
+license-file = "LICENSE"
+
+
 [workspace]
 resolver = "2"
 members = [
