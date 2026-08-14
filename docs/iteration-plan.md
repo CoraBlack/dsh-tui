@@ -170,10 +170,12 @@
 | T10-F2 | slash 命令扩展：`/theme dark\|light`（本地切换）、`/sessions`（开列表）、`/rename <title>`（bridge `POST /rename` → `ctx.sessionTitle.rename`，append 已知 `session/title` 事件、latest-wins、resume 安全；仅 live 会话） | ✓ |
 | T10-U1 | 会话列表打磨：标题按列宽截断（unicode-width + 省略号）、相对时间（now/5m/3h/2d/日期）、live 置顶后 newest-first | ✓ |
 | T10-U2 | Esc 跳过问题面板（向桥提交空答案，轮询不弹回） | ✓ |
-| T10-待办 | markdown 轻渲染、渲染计时性能护栏、真实 key 冒烟（用户环境） | 未做 |
+| T10-U3 | Markdown 轻渲染：assistant 正文的 ``` 代码块（语言标记 + 缩进 + 30 行上限）、行内 `code`、**加粗**；新增 `Role::Code`；流式预览保持纯文本 | ✓ |
+| T10-Q1 | 渲染计时护栏：既有 `ten_thousand_events_render_within_budget`（10k 事件全量构建 <250ms、缓存重绘 <20ms）即护栏；markdown 后实测 37.2ms / 5.2ms（T8-7 记录 36ms / 5.3ms，无回归） | ✓ |
+| T10-待办 | 真实 key 冒烟（用户环境） | 未做 |
 
 > **关键事实（调研记录）**：`SessionPersistence` 服务无 delete API（只读只增），
 > 会话删除在 vender 契约内不可行，需上游支持；`session-title` 的
 > `rename(session, title)` 是公开 API，append 已知事件故 resume 安全。
-> 期间累计：201 个测试全绿（42 client + 108 tui + 7 bin + m0×3 + m1 +
+> 期间累计：208 个测试全绿（42 client + 115 tui + 7 bin + m0×3 + m1 +
 > m2×3 + m3 + m4 + m5 + t6×4 + 29 wire）。
