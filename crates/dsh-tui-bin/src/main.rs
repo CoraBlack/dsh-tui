@@ -16,7 +16,7 @@ use dsh_client::{
     answer_approval, discover_runtime, post_json, ClientError, ClientEvent, HarnessClient,
     InitOptions,
 };
-use dsh_tui::views::{ApprovalPanel, ConversationView, InputView, StatusBar};
+use dsh_tui::views::{ApprovalPanel, CommandHint, ConversationView, InputView, StatusBar};
 use dsh_tui::{
     map_event, parse_command, Action, App, AppState, Command, InterruptAction, LoopEvent,
 };
@@ -301,6 +301,7 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     let mut conversation = ConversationView::new();
     let mut input = InputView::new();
     let approval_panel = ApprovalPanel;
+    let command_hint = CommandHint;
     let status_bar = StatusBar;
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(TICK_INTERVAL_MS));
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
@@ -350,23 +351,37 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
             let active = app.active_state();
             let approvals = app.active_approvals();
             let approval_height = if approvals.is_empty() { 0 } else { 4 };
+            // Live command hint while typing a `/` command: one row above the
+            // input editor.
+            let hint_text = input.text();
+            let hint_height = if hint_text.starts_with('/') { 1 } else { 0 };
             terminal
                 .draw(|frame| {
-                    let chunks = Layout::vertical([
-                        Constraint::Min(3),
-                        Constraint::Length(approval_height as u16),
-                        Constraint::Length(3),
-                        Constraint::Length(1),
-                    ])
-                    .split(frame.area());
+                    let mut constraints = vec![Constraint::Min(3)];
+                    if approval_height > 0 {
+                        constraints.push(Constraint::Length(approval_height as u16));
+                    }
+                    if hint_height > 0 {
+                        constraints.push(Constraint::Length(hint_height as u16));
+                    }
+                    constraints.push(Constraint::Length(3));
+                    constraints.push(Constraint::Length(1));
+                    let chunks = Layout::vertical(constraints).split(frame.area());
+                    let mut next = 0;
                     if let Some(state) = active {
-                        conversation.render(state, chunks[0], frame.buffer_mut());
+                        conversation.render(state, chunks[next], frame.buffer_mut());
+                        next += 1;
                     }
                     if approval_height > 0 {
-                        approval_panel.render(&approvals, chunks[1], frame.buffer_mut());
+                        approval_panel.render(&approvals, chunks[next], frame.buffer_mut());
+                        next += 1;
                     }
-                    input.render(chunks[2], frame.buffer_mut());
-                    status_bar.render(&app, chunks[3], frame.buffer_mut());
+                    if hint_height > 0 {
+                        command_hint.render(&hint_text, chunks[next], frame.buffer_mut());
+                        next += 1;
+                    }
+                    input.render(chunks[next], frame.buffer_mut());
+                    status_bar.render(&app, chunks[next + 1], frame.buffer_mut());
                 })
                 .map_err(|e| ClientError::Launch(format!("draw: {e}")))?;
             app.mark_clean();

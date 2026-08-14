@@ -41,6 +41,11 @@ impl InputView {
         self.textarea.is_empty()
     }
 
+    /// The buffer's current text (multi-line joined with newlines).
+    pub fn text(&self) -> String {
+        self.textarea.lines().join("\n")
+    }
+
     /// Feeds one crossterm event into the editor. Returns whether the editor
     /// consumed it (all non-resize events are consumed).
     pub fn feed(&mut self, event: &crossterm::event::Event) -> bool {

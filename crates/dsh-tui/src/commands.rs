@@ -37,6 +37,25 @@ pub fn parse_command(text: &str) -> Option<Command> {
     }
 }
 
+/// All recognized command lines, for the live input hint and `/help`.
+pub const COMMAND_LINES: [&str; 4] = ["/help", "/quit", "/policy ask", "/policy never"];
+
+/// The live hint shown while typing: the command lines matching the current
+/// prefix. `None` when the input is not a command (`/`-prefixed single-line
+/// text); `Some([])` means a command prefix with no match (show unknown).
+pub fn suggest(text: &str) -> Option<Vec<&'static str>> {
+    if !text.starts_with('/') || text.contains('\n') {
+        return None;
+    }
+    Some(
+        COMMAND_LINES
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with(text))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +117,29 @@ mod tests {
     #[test]
     fn whitespace_between_slash_and_name_is_rejected() {
         assert_eq!(parse_command("/ help"), None);
+    }
+
+    #[test]
+    fn suggest_matches_prefixes_and_plain_text_is_none() {
+        assert_eq!(suggest("hello"), None);
+        assert_eq!(suggest(""), None);
+        assert_eq!(suggest("/multi\nline"), None);
+    }
+
+    #[test]
+    fn suggest_filters_command_lines() {
+        assert_eq!(
+            suggest("/"),
+            Some(vec!["/help", "/quit", "/policy ask", "/policy never"])
+        );
+        assert_eq!(suggest("/p"), Some(vec!["/policy ask", "/policy never"]));
+        assert_eq!(suggest("/policy a"), Some(vec!["/policy ask"]));
+        assert_eq!(suggest("/help"), Some(vec!["/help"]));
+    }
+
+    #[test]
+    fn suggest_reports_unknown_prefix_as_empty() {
+        assert_eq!(suggest("/zzz"), Some(vec![]));
+        assert_eq!(suggest("/policy x"), Some(vec![]));
     }
 }
