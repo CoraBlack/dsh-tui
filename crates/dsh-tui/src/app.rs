@@ -85,6 +85,16 @@ impl App {
         self.dirty = true;
     }
 
+    /// Marks the runtime handshake complete. The runtime emits no events
+    /// before the first prompt, so without this the app would stay `Booting`
+    /// and refuse to submit input.
+    pub fn mark_connected(&mut self) {
+        if self.state == AppState::Booting {
+            self.state = AppState::Ready;
+            self.dirty = true;
+        }
+    }
+
     /// Marks the frame as rendered.
     pub fn mark_clean(&mut self) {
         self.dirty = false;
@@ -158,6 +168,25 @@ mod tests {
         assert_eq!(app.active_session.as_deref(), Some("s1"));
         assert_eq!(app.state, AppState::Ready);
         assert!(app.dirty);
+    }
+
+    #[test]
+    fn mark_connected_leaves_booting_for_ready() {
+        let mut app = App::new();
+        app.mark_connected();
+        assert_eq!(app.state, AppState::Ready);
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn mark_connected_does_not_override_running_or_quitting() {
+        let mut app = App::new();
+        app.apply_client_event(status(SessionStatus::Running));
+        app.mark_connected();
+        assert_eq!(app.state, AppState::Running);
+        app.request_quit();
+        app.mark_connected();
+        assert_eq!(app.state, AppState::Quitting, "quit is sticky");
     }
 
     #[test]

@@ -274,6 +274,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     });
 
     let mut app = App::new();
+    // The runtime emits no events before the first prompt; without this the
+    // app would stay `Booting` and submit would be silently ignored.
+    app.mark_connected();
     let mut conversation = ConversationView::new();
     let mut input = InputView::new();
     let status_bar = StatusBar;
