@@ -192,6 +192,14 @@ fn resolve_config_dir(args: &Args) -> Option<std::path::PathBuf> {
     config.and_then(|path| path.parent().map(std::path::Path::to_path_buf))
 }
 
+/// The input-history file: beside the composition (like the bridge port),
+/// or the working directory for bridge-less runs.
+fn history_path(args: &Args) -> std::path::PathBuf {
+    resolve_config_dir(args)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .join(".tui-history.json")
+}
+
 /// Discovers the bridge's loopback port by polling `config_dir/.bridge-port`
 /// until something listens on the published port or the timeout expires.
 /// The bridge is a child process, so the file may appear after the runtime
@@ -364,6 +372,13 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     }
     let mut conversation = ConversationView::new();
     let mut input = InputView::new();
+    // Persisted prompt history: restore on startup, save on every submit.
+    let history_path = history_path(&args);
+    if history_path.is_file() {
+        if let Err(e) = input.load_history(&history_path) {
+            tracing::warn!(error = %e, "input history load failed");
+        }
+    }
     let mut session_list = SessionListView::default();
     let mut question_panel = QuestionPanelView::default();
     let approval_panel = ApprovalPanel;
@@ -578,6 +593,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
         if submit_requested {
             submit_requested = false;
             if let Some(text) = input.submit() {
+                if let Err(e) = input.save_history(&history_path) {
+                    tracing::warn!(error = %e, "input history save failed");
+                }
                 handle_submit(&text, &mut app, &mut client).await?;
             }
         }

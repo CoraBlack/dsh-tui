@@ -99,6 +99,28 @@ impl InputView {
         true
     }
 
+    /// Loads persisted history entries from `path` (a JSON array of prompt
+    /// strings), replacing the in-memory history. The caller decides what a
+    /// missing file means; unreadable or malformed content is an error.
+    pub fn load_history(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let entries: Vec<String> = serde_json::from_str(&content)
+            .map_err(|e| format!("parse {}: {e}", path.display()))?;
+        self.history = entries;
+        self.history.truncate(HISTORY_MAX);
+        self.history_index = None;
+        Ok(())
+    }
+
+    /// Persists the submission history to `path` as a JSON array of prompt
+    /// strings (capped at `HISTORY_MAX`).
+    pub fn save_history(&self, path: &std::path::Path) -> Result<(), String> {
+        let content = serde_json::to_string(&self.history)
+            .map_err(|e| format!("serialize history: {e}"))?;
+        std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
     /// Navigates to the next history entry (newer). Returns `false` when
     /// already at the live buffer.
     pub fn history_next(&mut self) -> bool {
@@ -245,6 +267,55 @@ mod tests {
         type_text(&mut view, "same");
         view.submit();
         assert_eq!(view.history.len(), 1);
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dsh-tui-input-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn history_persists_round_trip() {
+        let dir = temp_dir();
+        let path = dir.join("history.json");
+        let mut view = InputView::new();
+        type_text(&mut view, "first prompt");
+        view.submit();
+        type_text(&mut view, "second prompt");
+        view.submit();
+        view.save_history(&path).expect("save history");
+
+        let mut loaded = InputView::new();
+        loaded.load_history(&path).expect("load history");
+        assert!(loaded.history_prev(), "first recall");
+        assert_eq!(loaded.text(), "second prompt");
+        assert!(loaded.history_prev(), "second recall");
+        assert_eq!(loaded.text(), "first prompt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_history_rejects_unreadable_and_malformed_files() {
+        let dir = temp_dir();
+        let missing = dir.join("missing.json");
+        assert!(
+            load_history_errors(&missing),
+            "missing file must error (the caller decides NotFound)"
+        );
+        let malformed = dir.join("malformed.json");
+        std::fs::write(&malformed, "not json").unwrap();
+        assert!(load_history_errors(&malformed), "malformed file must error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn load_history_errors(path: &std::path::Path) -> bool {
+        let mut view = InputView::new();
+        view.load_history(path).is_err()
     }
 
     #[test]
