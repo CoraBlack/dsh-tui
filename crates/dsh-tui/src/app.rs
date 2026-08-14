@@ -226,6 +226,25 @@ impl App {
         self.resumed_session.as_deref().unwrap_or(client_session_id)
     }
 
+    /// Drops the active view and the resumed-session routing: the `n` new
+    /// session command. The next prompt activates the SDK client's own
+    /// session (see `activate_session`), so the fresh reply lands in view
+    /// instead of the previously restored conversation.
+    pub fn start_fresh_session(&mut self) {
+        self.active_session = None;
+        self.resumed_session = None;
+        self.dirty = true;
+    }
+
+    /// Makes `session_id` the rendered session. The submit path calls this
+    /// for the SDK client's own session BEFORE sending a fresh prompt: after
+    /// a restore the store's first session is the old one, so relying on
+    /// auto-selection would keep the old conversation on screen.
+    pub fn activate_session(&mut self, session_id: &str) {
+        self.active_session = Some(session_id.to_string());
+        self.dirty = true;
+    }
+
     /// Restores a fetched session log: folds every event into the store and
     /// makes the session active, replaying history without a live runtime.
     pub fn restore_session_log(
@@ -591,5 +610,37 @@ mod tests {
             "clear without a resumed session must not mark dirty"
         );
         assert_eq!(app.action_session_id("client-1"), "client-1");
+    }
+
+    #[test]
+    fn start_fresh_session_clears_active_and_resumed() {
+        let mut app = App::new();
+        app.apply_client_event(session_event_for("old", "turn/start", 0));
+        app.set_resumed_session("old");
+        app.mark_clean();
+        app.start_fresh_session();
+        assert_eq!(app.active_session, None, "view must drop the old session");
+        assert_eq!(
+            app.resumed_session, None,
+            "fresh prompts must not route via the bridge"
+        );
+        assert!(app.dirty);
+        assert_eq!(app.action_session_id("client-1"), "client-1");
+    }
+
+    #[test]
+    fn activate_session_wins_over_store_order() {
+        // After a restore the store's first session is the old one, so plain
+        // auto-selection would keep the old conversation on screen; the
+        // submit path must activate the SDK client's own session explicitly.
+        let mut app = App::new();
+        app.apply_client_event(session_event_for("old", "turn/start", 0));
+        app.start_fresh_session();
+        app.activate_session("client-1");
+        assert_eq!(app.active_session.as_deref(), Some("client-1"));
+        // Later events for the old session must not steal the view back.
+        app.apply_client_event(session_event_for("old", "turn/end", 1));
+        assert_eq!(app.active_session.as_deref(), Some("client-1"));
+        assert!(app.dirty);
     }
 }

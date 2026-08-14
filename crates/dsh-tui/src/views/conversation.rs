@@ -83,9 +83,13 @@ struct RenderCache {
     total: usize,
 }
 
-/// A cheap fingerprint of everything that affects the timeline build:
-/// session contents, the expanded sets, subagent runs, and the pane width.
-/// Scroll-only redraws keep the same fingerprint and reuse the cache.
+/// A cheap fingerprint of everything that affects the COMMITTED timeline
+/// build: session contents, the expanded sets, subagent runs, and the pane
+/// width. The live streaming tail is rebuilt fresh every frame (chunks
+/// arrive between ticks), so it never invalidates this cache; tool results
+/// fold into an existing card without changing the map length, so each
+/// card's completion markers are fingerprinted explicitly. Scroll-only
+/// redraws keep the same fingerprint and reuse the cache.
 fn render_fingerprint(
     view: &ConversationView,
     state: &SessionState,
@@ -98,8 +102,19 @@ fn render_fingerprint(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     state.messages.len().hash(&mut hasher);
     state.messages.iter().for_each(|m| m.seq.hash(&mut hasher));
-    state.tool_calls.len().hash(&mut hasher);
-    state.streaming.is_some().hash(&mut hasher);
+    let mut tools: Vec<(u64, bool, bool)> = state
+        .tool_calls
+        .values()
+        .map(|call| {
+            (
+                call.seq,
+                call.result_text.is_some(),
+                call.result_error.is_some(),
+            )
+        })
+        .collect();
+    tools.sort_unstable();
+    tools.hash(&mut hasher);
     theme.mode.hash(&mut hasher);
     theme.no_color.hash(&mut hasher);
     subagents.len().hash(&mut hasher);
@@ -109,6 +124,12 @@ fn render_fingerprint(
             .map(|s| s.messages.len())
             .unwrap_or(0);
         child_len.hash(&mut hasher);
+        // A streaming child transcript mutates without adding messages.
+        let child_stream_len: Option<(usize, usize)> = child_states
+            .get(&run.child_session_id)
+            .and_then(|s| s.streaming.as_ref())
+            .map(|s| (s.text.chars().count(), s.reasoning.chars().count()));
+        child_stream_len.hash(&mut hasher);
     }
     width.hash(&mut hasher);
     // The expanded sets change which lines a block renders, so they are
@@ -126,26 +147,20 @@ fn render_fingerprint(
 }
 
 impl ConversationView {
-    /// Builds the (unwrapped) timeline blocks for one session's fold state,
-    /// honoring the expanded sets. Messages, completed tool cards, and the
-    /// parent's subagent transcripts are interleaved by event seq.
-    fn timeline_blocks(
+    /// Builds the (unwrapped) timeline blocks for one session's COMMITTED
+    /// fold state, honoring the expanded sets. Messages, completed tool
+    /// cards, and the parent's subagent transcripts are interleaved by event
+    /// seq. The live streaming tail is excluded: render() rebuilds it fresh
+    /// every frame so chunk arrivals never invalidate the committed cache.
+    fn committed_blocks(
         &self,
         state: &SessionState,
         theme: &crate::theme::ThemeCtx,
         subagents: &[dsh_client::SubagentRun],
         child_states: &dsh_client::SessionStore,
     ) -> Vec<TimelineBlock> {
-        if state.messages.is_empty() && state.streaming.is_none() && state.tool_calls.is_empty() {
-            return vec![TimelineBlock {
-                seq: 0,
-                fold: None,
-                fold_line: 0,
-                lines: vec![Line::from(Span::styled(
-                    "no conversation yet — type a prompt and press Enter",
-                    Style::default().fg(theme.color(crate::theme::Role::Dim)),
-                ))],
-            }];
+        if state.messages.is_empty() && state.tool_calls.is_empty() {
+            return Vec::new();
         }
         let mut timeline: Vec<TimelineBlock> = state
             .messages
@@ -205,14 +220,6 @@ impl ConversationView {
             });
         }
         timeline.sort_by_key(|block| block.seq);
-        if let Some(stream) = &state.streaming {
-            timeline.push(TimelineBlock {
-                seq: u64::MAX,
-                fold: None,
-                fold_line: 0,
-                lines: streaming_lines(stream, theme),
-            });
-        }
         timeline
     }
 
@@ -233,6 +240,18 @@ impl ConversationView {
     /// Jumps to the latest content.
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_offset = 0;
+    }
+
+    /// Drops all cached rendering and view-local state: used when the
+    /// conversation switches to a fresh session (the `n` command), so the
+    /// pane cannot show stale content or folds from the previous session.
+    pub fn reset(&mut self) {
+        self.cache = None;
+        self.scroll_offset = 0;
+        self.expanded_tools.clear();
+        self.expanded_reasoning.clear();
+        self.expanded_subagents.clear();
+        self.fold_rows.clear();
     }
 
     /// Toggles one tool call's card between summary and expanded.
@@ -300,6 +319,17 @@ impl ConversationView {
             Paragraph::new(placeholder).render(area, buf);
             return 1;
         };
+        // Nothing committed and no live stream: the hint line. A stream with
+        // no committed content yet renders the fresh tail below instead.
+        if state.messages.is_empty() && state.tool_calls.is_empty() && state.streaming.is_none() {
+            self.cache = None;
+            let placeholder = Line::from(Span::styled(
+                "no conversation yet — type a prompt and press Enter",
+                Style::default().fg(theme.color(crate::theme::Role::Dim)),
+            ));
+            Paragraph::new(placeholder).render(area, buf);
+            return 1;
+        }
         let fingerprint =
             render_fingerprint(self, state, theme, subagents, child_states, area.width);
         let use_cache = self
@@ -308,7 +338,7 @@ impl ConversationView {
             .map(|cache| cache.fingerprint == fingerprint)
             .unwrap_or(false);
         if !use_cache {
-            let blocks = self.timeline_blocks(state, theme, subagents, child_states);
+            let blocks = self.committed_blocks(state, theme, subagents, child_states);
             let block_rows: Vec<usize> = blocks
                 .iter()
                 .map(|block| wrapped_line_count(&block.lines, area.width))
@@ -332,7 +362,19 @@ impl ConversationView {
             });
         }
         let cache = self.cache.as_ref().expect("cache populated");
-        let total = cache.total;
+        // The live streaming tail is rebuilt fresh every frame from the
+        // current chunk accumulation — chunks must never wait for a cache
+        // invalidation to become visible.
+        let tail_lines: Vec<Line<'static>> = state
+            .streaming
+            .as_ref()
+            .map(|stream| streaming_lines(stream, theme))
+            .unwrap_or_default();
+        let tail_rows: Vec<usize> = tail_lines
+            .iter()
+            .map(|line| wrapped_line_count(std::slice::from_ref(line), area.width))
+            .collect();
+        let total = cache.total + tail_rows.iter().sum::<usize>();
         // The hit map depends on the rendered layout (scroll + area), so it
         // is rebuilt every frame, but from the cached per-block row counts.
         let scroll =
@@ -359,17 +401,18 @@ impl ConversationView {
         }
         // Windowed rendering: only the wrapped rows in [scroll, scroll+height)
         // are laid out, so a 10k-event session costs O(visible) per redraw.
-        let mut window_lines = Vec::with_capacity(cache.lines.len().min(area.height as usize * 2));
+        let mut window_lines = Vec::with_capacity(
+            (cache.lines.len() + tail_lines.len()).min(area.height as usize * 2),
+        );
         let mut window_scroll = 0usize;
         let mut row_cursor = 0usize;
         let viewport_bottom = scroll + area.height as usize;
-        for (line_index, line) in cache.lines.iter().enumerate() {
-            let line_rows = cache.line_rows[line_index];
+        let mut push_visible = |line: &Line<'static>, line_rows: usize| {
             let line_start = row_cursor;
             let line_end = row_cursor + line_rows;
             row_cursor = line_end;
             if line_end <= scroll || line_start >= viewport_bottom {
-                continue;
+                return;
             }
             if window_lines.is_empty() {
                 // The first visible line may start mid-wrap; the paragraph
@@ -377,6 +420,12 @@ impl ConversationView {
                 window_scroll = scroll.saturating_sub(line_start);
             }
             window_lines.push(line.clone());
+        };
+        for (line, line_rows) in cache.lines.iter().zip(&cache.line_rows) {
+            push_visible(line, *line_rows);
+        }
+        for (line, line_rows) in tail_lines.iter().zip(&tail_rows) {
+            push_visible(line, *line_rows);
         }
         let paragraph = Paragraph::new(window_lines)
             .wrap(Wrap { trim: false })
@@ -1253,6 +1302,100 @@ mod tests {
         assert!(
             joined.contains("think"),
             "streaming reasoning missing: {joined:?}"
+        );
+    }
+
+    /// Renders with ONE reused view instance (the fingerprint/cache path
+    /// every live frame takes), unlike `render` which builds a fresh view.
+    fn render_same_view(
+        view: &mut ConversationView,
+        state: Option<&SessionState>,
+        width: u16,
+        height: u16,
+    ) -> Vec<String> {
+        let store = dsh_client::SessionStore::new();
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = theme();
+        terminal
+            .draw(|frame| {
+                view.render(state, &theme, frame.area(), frame.buffer_mut(), &[], &store);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        buffer_lines(&buf)
+    }
+
+    #[test]
+    fn streaming_tail_updates_between_frames() {
+        // The cached-render regression: chunks mutate the streaming tail,
+        // and the tail must be rebuilt every frame even when the committed
+        // fingerprint is unchanged — the T8-7 cache must not freeze the
+        // preview on its first chunk.
+        let mut state = SessionState::new("s1".into());
+        apply(&mut state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            &mut state,
+            "assistant/chunk",
+            1,
+            json!({"turn": 1, "step": 1, "chunk": {"type": "text-delta", "index": 0, "text": "hel"}}),
+        );
+        let mut view = ConversationView::new();
+        let first = render_same_view(&mut view, Some(&state), 80, 24);
+        let first_joined = first.join("\n");
+        assert!(
+            first_joined.contains("hel"),
+            "first frame missing: {first_joined:?}"
+        );
+        apply(
+            &mut state,
+            "assistant/chunk",
+            2,
+            json!({"turn": 1, "step": 1, "chunk": {"type": "text-delta", "index": 0, "text": "lo"}}),
+        );
+        let second = render_same_view(&mut view, Some(&state), 80, 24);
+        let joined = second.join("\n");
+        assert!(
+            joined.contains("hello"),
+            "later chunk must appear on the next frame: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn tool_result_appears_on_a_later_frame() {
+        // Tool results fold into an existing card without adding a message;
+        // the committed fingerprint must invalidate so the result text shows
+        // immediately instead of at the next message event.
+        let mut state = SessionState::new("s1".into());
+        apply(&mut state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            &mut state,
+            "tool/call",
+            1,
+            json!({"turn": 1, "step": 1, "callId": "c1", "name": "bash", "arguments": "{\"command\":\"ls\"}"}),
+        );
+        let mut view = ConversationView::new();
+        let first = render_same_view(&mut view, Some(&state), 80, 24);
+        assert!(
+            !first.join("\n").contains("file.txt"),
+            "result must not show before its event"
+        );
+        apply(
+            &mut state,
+            "tool/result",
+            2,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "tr1", "role": "tool",
+                "content": [{"type": "tool-result", "toolCallId": "c1",
+                    "content": [{"type": "text", "text": "file.txt"}]}],
+                "source": {"kind": "tool", "toolName": "bash"}
+            }}),
+        );
+        let second = render_same_view(&mut view, Some(&state), 80, 24);
+        let joined = second.join("\n");
+        assert!(
+            joined.contains("bash") && joined.contains("file.txt"),
+            "completed card must appear after its result: {joined:?}"
         );
     }
 

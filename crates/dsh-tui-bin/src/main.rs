@@ -470,7 +470,10 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     }
                     TermResult::NewSession => {
                         app.close_session_list();
-                        app.clear_resumed_session();
+                        // Drop the restored view and resume routing: the next
+                        // prompt activates the SDK client's own session.
+                        app.start_fresh_session();
+                        conversation.reset();
                         app.message = Some("type a prompt to start a new session".into());
                     }
                     TermResult::QuestionMove { dq, do_ } => {
@@ -866,6 +869,10 @@ async fn handle_submit(
                     }
                 }
             } else {
+                // Activate the SDK client's own session BEFORE sending: after
+                // a restore the store's first session is the old one, so the
+                // fresh reply would otherwise land on an invisible session.
+                app.activate_session(client.session_id());
                 client.prompt(text).await?;
                 app.message = Some("queued".into());
             }

@@ -153,7 +153,7 @@ async fn t6_resume_survives_restart_and_follows_up() {
     let _ = std::fs::remove_file(bridge_port_file());
 }
 
-/// Consumes events until the follow-up user message is folded AND a
+/// Consumes events until the user message `user_text` is folded AND a
 /// turn/end for a turn numbered at least `min_turn` arrives. The restored
 /// log already ends with an older completed turn, so the fold's stale
 /// `last_turn_end_reason` cannot gate the wait; the turn number from the
@@ -163,8 +163,9 @@ async fn wait_for_followup_turn(
     client: &mut HarnessClient,
     app: &mut App,
     min_turn: u64,
+    user_text: &str,
 ) -> (Option<String>, usize) {
-    let mut saw_follow_up = false;
+    let mut saw_user_message = false;
     loop {
         let Some(event) = client.next_event().await else {
             panic!("event stream closed mid-turn");
@@ -180,11 +181,11 @@ async fn wait_for_followup_turn(
         if state
             .messages
             .iter()
-            .any(|m| m.role == "user" && m.text.contains("follow up"))
+            .any(|m| m.role == "user" && m.text.contains(user_text))
         {
-            saw_follow_up = true;
+            saw_user_message = true;
         }
-        if saw_follow_up && new_turn_ended {
+        if saw_user_message && new_turn_ended {
             let state = app.active_state().expect("active state");
             return (
                 state.last_turn_end_reason.clone(),
@@ -196,6 +197,48 @@ async fn wait_for_followup_turn(
             );
         }
     }
+}
+
+/// Renders the app's active session through the real ConversationView and
+/// returns the on-screen text — rendering-level assertions catch view
+/// regressions (e.g. stale caches) that state-level assertions cannot.
+fn render_active(app: &App) -> String {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let backend = TestBackend::new(120, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut view = dsh_tui::views::ConversationView::new();
+    let theme = dsh_tui::ThemeCtx {
+        mode: dsh_tui::ThemeMode::Dark,
+        no_color: false,
+    };
+    let subagents: Vec<dsh_client::SubagentRun> = app
+        .active_session
+        .as_deref()
+        .map(|id| app.store.children_of(id).to_vec())
+        .unwrap_or_default();
+    terminal
+        .draw(|frame| {
+            view.render(
+                app.active_state(),
+                &theme,
+                frame.area(),
+                frame.buffer_mut(),
+                &subagents,
+                &app.store,
+            );
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let width = buf.area.width as usize;
+    (0..buf.area.height as usize)
+        .map(|row| {
+            (0..width)
+                .map(|col| buf[(col as u16, row as u16)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The real TUI restore flow with MINTED session ids (the TUI spawns without
@@ -301,7 +344,8 @@ async fn t6_tui_restore_follows_up_on_the_restored_session() {
         let (status, response) =
             post_json(port, "/prompt", &body, Duration::from_secs(10)).expect("post /prompt");
         assert_eq!(status, 200, "prompt answered {status}: {response}");
-        let (reason, assistant_count) = wait_for_followup_turn(&mut second, &mut app, 2).await;
+        let (reason, assistant_count) =
+            wait_for_followup_turn(&mut second, &mut app, 2, "follow up").await;
 
         // The follow-up turn must complete AND produce its own reply in the
         // RESTORED session's view (the restored log already contains one
@@ -330,6 +374,14 @@ async fn t6_tui_restore_follows_up_on_the_restored_session() {
                 .iter()
                 .any(|m| m.role == "assistant" && m.text.contains("mock answer")),
             "reply must fold into the restored session"
+        );
+
+        // The RENDERED conversation must show the resumed turn's reply too
+        // (the view is the user-visible surface, not just the fold state).
+        let rendered = render_active(&app);
+        assert!(
+            rendered.contains("follow up") && rendered.contains("mock answer"),
+            "rendered conversation must show the resumed turn: {rendered:?}"
         );
 
         second.close().await.expect("clean close");
@@ -404,7 +456,8 @@ async fn t6_resume_without_route_fails_the_resumed_turn() {
         let (status, response) =
             post_json(port, "/prompt", &body, Duration::from_secs(10)).expect("post /prompt");
         assert_eq!(status, 200, "prompt answered {status}: {response}");
-        let (reason, assistant_count) = wait_for_followup_turn(&mut second, &mut app, 2).await;
+        let (reason, assistant_count) =
+            wait_for_followup_turn(&mut second, &mut app, 2, "follow up").await;
 
         // The resumed turn must fail: no route means no model call, so no
         // new assistant message and a non-completed turn end. (The second
@@ -423,6 +476,131 @@ async fn t6_resume_without_route_fails_the_resumed_turn() {
     })
     .await
     .expect("route-less resume scenario exceeded 240s");
+
+    let _ = mock.kill().await;
+    let _ = mock.wait().await;
+    let _ = std::fs::remove_dir_all(&session_root);
+    let _ = std::fs::remove_file(bridge_port_file());
+}
+
+/// The `n` new-session flow after a restore: the view must drop the
+/// restored conversation and the next fresh prompt (SDK `session/prompt` on
+/// the client's own minted id) must render its reply — not the restored
+/// history. This pins the "n still shows the old conversation / no reply"
+/// regression.
+#[tokio::test]
+async fn t6_new_session_after_restore_renders_fresh_reply() {
+    let harness = harness_dir();
+    if !harness_built(&harness) {
+        eprintln!(
+            "SKIP: runtime bin not found at {} — build the harness first",
+            common::runtime_bin(&harness).display()
+        );
+        return;
+    }
+
+    // Serialize against other runtime-spawning tests: every bridge publishes
+    // its port to the same configs/.bridge-port file.
+    let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
+
+    let (mut mock, mock_base_url) = spawn_mock_llm(&MockSpec {
+        sequence: "success".into(),
+        success_text: Some("mock answer".into()),
+        ..MockSpec::default()
+    })
+    .await;
+    let session_root = temp_session_root();
+
+    let config = wrapper_root().join("configs/tui.cordis.yml");
+    assert!(config.is_file(), "tui.cordis.yml missing at {config:?}");
+    let spec = dsh_client::discover_runtime(Some(&harness))
+        .expect("discover runtime")
+        .with_config(config);
+    let env = mock_env(&mock_base_url, &session_root);
+    let cwd = session_root.to_string_lossy().into_owned();
+    let init = |cwd: &str| InitOptions {
+        cwd: cwd.to_string(),
+        provider: "deepseek-official".into(),
+        model: "deepseek-v4-flash".into(),
+        max_tokens: None,
+        // The TUI passes no session id; the client mints one per spawn.
+        session_id: None,
+    };
+
+    tokio::time::timeout(Duration::from_secs(240), async {
+        // First runtime: minted session id, one completed turn, close so the
+        // session persists.
+        let mut first = HarnessClient::spawn(spec.clone(), &env, init(&cwd))
+            .await
+            .expect("spawn + initialize");
+        let mut app = App::new();
+        app.mark_connected();
+        let _ = first.prompt("first prompt").await.expect("prompt enqueue");
+        run_turn_to_completion(&mut first, &mut app).await;
+        let restored_id = first.session_id().to_string();
+        first.close().await.expect("clean close");
+        drop(first);
+        let _ = std::fs::remove_file(bridge_port_file());
+
+        // Second runtime: restore the persisted session (TUI restore flow),
+        // then press-n equivalent: drop the view + resume routing.
+        let mut second = HarnessClient::spawn(spec.clone(), &env, init(&cwd))
+            .await
+            .expect("spawn + initialize");
+        let mut app = App::new();
+        app.mark_connected();
+        let port = wait_for_bridge_port(Duration::from_secs(30)).await;
+        let log = read_session_log(port, &restored_id, Duration::from_secs(10))
+            .expect("read session log");
+        app.restore_session_log(&restored_id, &log.events);
+        let body = json!({
+            "sessionId": restored_id,
+            "provider": "deepseek-official",
+            "model": "deepseek-v4-flash",
+        })
+        .to_string();
+        let (status, response) =
+            post_json(port, "/resume", &body, Duration::from_secs(30)).expect("post /resume");
+        assert_eq!(status, 200, "resume answered {status}: {response}");
+        app.start_fresh_session();
+        assert_eq!(app.active_session, None, "n must drop the restored view");
+
+        // The TUI fresh-submit path: activate the client's own session and
+        // prompt through the SDK (the runtime lazily creates it).
+        app.activate_session(second.session_id());
+        let _ = second
+            .prompt("fresh question")
+            .await
+            .expect("prompt enqueue");
+        let (reason, _assistant_count) =
+            wait_for_followup_turn(&mut second, &mut app, 1, "fresh question").await;
+        assert_eq!(
+            reason.as_deref(),
+            Some("completed"),
+            "fresh turn must complete"
+        );
+        assert_eq!(
+            app.active_session.as_deref(),
+            Some(second.session_id()),
+            "the fresh session must stay active"
+        );
+
+        // The rendered view must show the fresh turn, NOT the restored
+        // history.
+        let rendered = render_active(&app);
+        assert!(
+            rendered.contains("fresh question") && rendered.contains("mock answer"),
+            "rendered conversation must show the fresh reply: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("first prompt"),
+            "restored history must not leak into the fresh view: {rendered:?}"
+        );
+
+        second.close().await.expect("clean close");
+    })
+    .await
+    .expect("new-session-after-restore scenario exceeded 240s");
 
     let _ = mock.kill().await;
     let _ = mock.wait().await;
