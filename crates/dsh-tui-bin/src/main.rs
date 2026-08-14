@@ -596,7 +596,10 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                 if let Err(e) = input.save_history(&history_path) {
                     tracing::warn!(error = %e, "input history save failed");
                 }
-                handle_submit(&text, &mut app, &mut client).await?;
+                let action = handle_submit(&text, &mut app, &mut client).await?;
+                if action == SubmitAction::OpenSessionList {
+                    refresh_session_list(&mut app, &mut session_list, config_dir.as_deref());
+                }
             }
         }
         if app.dirty {
@@ -866,25 +869,43 @@ fn interrupt_or_quit(app: &mut App, client: &HarnessClient) -> bool {
     }
 }
 
+/// What a submitted line asked the loop to do beyond its local handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmitAction {
+    /// Nothing further.
+    None,
+    /// `/sessions`: open the session-list overlay.
+    OpenSessionList,
+}
+
 /// One submitted line: slash commands run locally (or through the bridge),
 /// everything else is a prompt. Commands never reach the model.
 async fn handle_submit(
     text: &str,
     app: &mut App,
     client: &mut HarnessClient,
-) -> Result<(), ClientError> {
+) -> Result<SubmitAction, ClientError> {
     match parse_command(text) {
         Some(Command::Help) => {
-            app.set_message("/help /quit /policy ask|never");
+            app.set_message("/help /quit /policy ask|never /theme dark|light /sessions");
+            Ok(SubmitAction::None)
         }
         Some(Command::Quit) => {
             app.request_quit();
+            Ok(SubmitAction::None)
         }
+        Some(Command::Theme { mode }) => {
+            app.theme_mode = mode;
+            app.dirty = true;
+            app.set_message(format!("theme set to {mode:?}"));
+            Ok(SubmitAction::None)
+        }
+        Some(Command::Sessions) => Ok(SubmitAction::OpenSessionList),
         Some(Command::Policy { policy }) => {
             let policy_label = policy.clone();
             let Some(port) = app.bridge_port() else {
                 app.set_message("no bridge: /policy unavailable");
-                return Ok(());
+                return Ok(SubmitAction::None);
             };
             let body = json!({
                 "sessionId": app.action_session_id(client.session_id()),
@@ -902,9 +923,11 @@ async fn handle_submit(
                     app.set_message(format!("policy failed: {e}"));
                 }
             }
+            Ok(SubmitAction::None)
         }
         None if text.starts_with('/') => {
             app.set_message(format!("unknown command: {text} (try /help)"));
+            Ok(SubmitAction::None)
         }
         None => {
             if app.resumed_session.is_some() {
@@ -913,7 +936,7 @@ async fn handle_submit(
                 // know the session id).
                 let Some(port) = app.bridge_port() else {
                     app.set_message("no bridge: cannot prompt restored session");
-                    return Ok(());
+                    return Ok(SubmitAction::None);
                 };
                 let body = json!({
                     "sessionId": app.action_session_id(client.session_id()),
@@ -939,9 +962,9 @@ async fn handle_submit(
                 client.prompt(text).await?;
                 app.set_message("queued");
             }
+            Ok(SubmitAction::None)
         }
     }
-    Ok(())
 }
 
 /// Handles one terminal event; editor keys feed the input view, scroll keys

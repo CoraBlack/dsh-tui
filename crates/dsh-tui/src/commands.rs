@@ -13,6 +13,10 @@ pub enum Command {
     Quit,
     /// Switch the session's approval policy through the bridge.
     Policy { policy: String },
+    /// Switch the palette mode locally (overrides `DSH_THEME` for the run).
+    Theme { mode: crate::theme::ThemeMode },
+    /// Open the session-list overlay (same as Ctrl+R).
+    Sessions,
 }
 
 /// Parses a submitted line into a command. Plain text (no leading `/`), an
@@ -33,12 +37,27 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("policy", [policy]) if *policy == "ask" || *policy == "never" => Some(Command::Policy {
             policy: (*policy).to_string(),
         }),
+        ("theme", ["dark"]) => Some(Command::Theme {
+            mode: crate::theme::ThemeMode::Dark,
+        }),
+        ("theme", ["light"]) => Some(Command::Theme {
+            mode: crate::theme::ThemeMode::Light,
+        }),
+        ("sessions", []) => Some(Command::Sessions),
         _ => None,
     }
 }
 
 /// All recognized command lines, for the live input hint and `/help`.
-pub const COMMAND_LINES: [&str; 4] = ["/help", "/quit", "/policy ask", "/policy never"];
+pub const COMMAND_LINES: [&str; 7] = [
+    "/help",
+    "/quit",
+    "/policy ask",
+    "/policy never",
+    "/theme dark",
+    "/theme light",
+    "/sessions",
+];
 
 /// The live hint shown while typing: the command lines matching the current
 /// prefix. `None` when the input is not a command (`/`-prefixed single-line
@@ -83,6 +102,23 @@ mod tests {
     }
 
     #[test]
+    fn theme_and_sessions_parse() {
+        assert_eq!(
+            parse_command("/theme dark"),
+            Some(Command::Theme {
+                mode: crate::theme::ThemeMode::Dark
+            })
+        );
+        assert_eq!(
+            parse_command("/theme light"),
+            Some(Command::Theme {
+                mode: crate::theme::ThemeMode::Light
+            })
+        );
+        assert_eq!(parse_command("/sessions"), Some(Command::Sessions));
+    }
+
+    #[test]
     fn plain_text_and_empty_lines_are_not_commands() {
         assert_eq!(parse_command("hello"), None);
         assert_eq!(parse_command(""), None);
@@ -94,6 +130,9 @@ mod tests {
         assert_eq!(parse_command("/unknown"), None);
         assert_eq!(parse_command("/policy sometimes"), None);
         assert_eq!(parse_command("/policy"), None, "missing argument");
+        assert_eq!(parse_command("/theme auto"), None, "unknown theme");
+        assert_eq!(parse_command("/theme"), None, "missing theme");
+        assert_eq!(parse_command("/sessions now"), None, "extra argument");
     }
 
     #[test]
@@ -130,10 +169,19 @@ mod tests {
     fn suggest_filters_command_lines() {
         assert_eq!(
             suggest("/"),
-            Some(vec!["/help", "/quit", "/policy ask", "/policy never"])
+            Some(vec![
+                "/help",
+                "/quit",
+                "/policy ask",
+                "/policy never",
+                "/theme dark",
+                "/theme light",
+                "/sessions"
+            ])
         );
         assert_eq!(suggest("/p"), Some(vec!["/policy ask", "/policy never"]));
         assert_eq!(suggest("/policy a"), Some(vec!["/policy ask"]));
+        assert_eq!(suggest("/t"), Some(vec!["/theme dark", "/theme light"]));
         assert_eq!(suggest("/help"), Some(vec!["/help"]));
     }
 
