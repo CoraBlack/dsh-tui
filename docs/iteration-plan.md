@@ -170,6 +170,7 @@
 | T10-F2 | slash 命令扩展：`/theme dark\|light`（本地切换）、`/sessions`（开列表）、`/rename <title>`（bridge `POST /rename` → `ctx.sessionTitle.rename`，append 已知 `session/title` 事件、latest-wins、resume 安全；仅 live 会话） | ✓ |
 | T10-F3 | 无 `DEEPSEEK_API_KEY` 时启动强制密钥输入界面（`views/key_prompt.rs`：掩码显示、Enter 确认/Esc 退出、空 key 拒绝、上限 256 字符；key 经 `extra_env` 仅注入本次 runtime；headless 无 key 直接报错） | ✓ |
 | T10-F4 | 复用 dsh 插件列表 + 注册 dsh-bridge：`tui.cordis.yml` 改用与 `examples/jsonrpc-agent/cordis.yml` 相同的 `@deepseek-ai/*` bare 名（从配置目录解析）；`configs/plugins.json` 注册表（21 个 dsh 包 + `dsh-tui-bridge` 包）+ `scripts/link-dsh-plugins.mjs` 幂等物化 junction/符号链接；TUI 与集成测试缺链时自动执行；CI 增加链接步骤 | ✓ |
+| T10-F5 | 配置文件支持（原生 dsh settings）：读取 `$DSH_HOME/settings.yaml`（默认 `~/.dsh/settings.yaml`，`.yml`/`.json` 亦可）顶层 `tui:` section（`$DSH_TUI_CONFIG` 覆盖文档路径）；支持 `provider`/`model`/`maxTokens`/`theme`/`cwd`/`config`；优先级 CLI > env > 配置 > 内置默认；示例 `configs/settings.example.yaml`；文档损坏报错并忽略 | ✓ |
 | T10-U1 | 会话列表打磨：标题按列宽截断（unicode-width + 省略号）、相对时间（now/5m/3h/2d/日期）、live 置顶后 newest-first | ✓ |
 | T10-U2 | Esc 跳过问题面板（向桥提交空答案，轮询不弹回） | ✓ |
 | T10-U3 | Markdown 轻渲染：assistant 正文的 ``` 代码块（语言标记 + 缩进 + 30 行上限）、行内 `code`、**加粗**；新增 `Role::Code`；流式预览保持纯文本 | ✓ |
@@ -182,5 +183,7 @@
 > bare 插件名从**配置目录**锚定解析（非 loader 上下文），故 wrapper 用
 > `configs/plugins.json` 注册表 + 链接脚本把 dsh 插件列表物化到
 > `configs/node_modules`（Windows junction / unix symlink，脚本幂等）。
-> 期间累计：213 个测试全绿（42 client + 120 tui + 7 bin + m0×3 + m1 +
+> dsh 配置体系：`settings-file` 提供者管理 `$DSH_HOME/settings.yaml`
+> （默认 `~/.dsh/settings.yaml`）——TUI 原生读其 `tui:` section。
+> 期间累计：218 个测试全绿（42 client + 125 tui + 7 bin + m0×3 + m1 +
 > m2×3 + m3 + m4 + m5 + t6×4 + 29 wire）。
