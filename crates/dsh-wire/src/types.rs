@@ -326,7 +326,9 @@ pub enum StreamChunk {
         usage: Value,
     },
     Finish {
-        reason: String,
+        /// `FinishReason` is an object union on the wire (e.g.
+        /// `{"kind":"stop"}`); kept raw because the union is merge-extensible.
+        reason: Value,
         #[serde(default)]
         replay_state: Option<Value>,
     },
@@ -381,7 +383,22 @@ pub struct TurnStartEventData {
 #[derive(Debug, Clone, Deserialize)]
 pub struct TurnEndEventData {
     pub turn: u64,
-    pub reason: String,
+    /// `TurnEndReason` is an object union on the wire (e.g.
+    /// `{"kind":"completed"}`); kept raw because the union is merge-extensible.
+    pub reason: Value,
+}
+
+impl TurnEndEventData {
+    /// The reason's stable `kind` tag when present, else a string reason,
+    /// else the raw rendering — a display label, never a closed-union match.
+    pub fn reason_label(&self) -> String {
+        self.reason
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .map(str::to_string)
+            .or_else(|| self.reason.as_str().map(str::to_string))
+            .unwrap_or_else(|| self.reason.to_string())
+    }
 }
 
 /// `step/start` and `step/end` event payload.
@@ -665,9 +682,15 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(block_end, StreamChunk::BlockEnd { .. }));
-        let finish: StreamChunk =
-            serde_json::from_value(json!({"type": "finish", "reason": "stop"})).unwrap();
-        assert!(matches!(finish, StreamChunk::Finish { reason, .. } if reason == "stop"));
+        let finish: StreamChunk = serde_json::from_value(json!({
+            "type": "finish",
+            "reason": {"kind": "stop"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            finish,
+            StreamChunk::Finish { ref reason, .. } if reason["kind"] == "stop"
+        ));
         // Unknown chunk kinds fail loudly; the fold treats them as opaque.
         assert!(serde_json::from_value::<StreamChunk>(json!({"type": "future-chunk"})).is_err());
     }

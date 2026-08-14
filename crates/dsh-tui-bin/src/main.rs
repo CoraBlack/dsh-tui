@@ -15,7 +15,7 @@ use crossterm::terminal::{
 use dsh_client::{discover_runtime, ClientError, ClientEvent, HarnessClient, InitOptions};
 use dsh_tui::views::{ConversationView, InputView, StatusBar};
 use dsh_tui::{map_event, Action, App, AppState, LoopEvent};
-use dsh_wire::types::{AssistantMessageEventData, ContentBlock};
+use dsh_wire::types::{AssistantMessageEventData, ContentBlock, TurnEndEventData};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::Terminal;
@@ -213,12 +213,10 @@ async fn run_headless(args: Args) -> Result<(), ClientError> {
                 }
             }
             ClientEvent::SessionEvent(n) if n.event.kind == "turn/end" => {
-                last_turn_end_reason = n
-                    .event
-                    .data
-                    .get("reason")
-                    .and_then(|r| r.as_str())
-                    .map(str::to_string);
+                last_turn_end_reason =
+                    serde_json::from_value::<TurnEndEventData>(n.event.data.clone())
+                        .ok()
+                        .map(|data| data.reason_label());
                 tracing::debug!(seq = n.event.seq, reason = ?last_turn_end_reason, "turn/end");
             }
             ClientEvent::SessionStatus(n) => {

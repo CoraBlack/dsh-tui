@@ -107,6 +107,26 @@ async fn m1_streaming_turn_renders_reasoning_and_final_text() {
             "streaming chunks must flow during the turn"
         );
 
+        // The real one-turn vocabulary must fold completely: no malformed
+        // known event, no unknown-required refusal, and the user message
+        // must be committed (the flat-payload regression guard).
+        assert!(
+            state.reconstruction_ok(),
+            "real vocabulary must reconstruct; protocol_error={:?}",
+            state.protocol_error
+        );
+        assert!(
+            state.protocol_error.is_none(),
+            "no payload may be malformed: {:?}",
+            state.protocol_error
+        );
+        let first = state.messages.first().expect("committed user message");
+        assert_eq!(first.role, "user");
+        assert_eq!(
+            first.text, "ping",
+            "user message must fold from the flat payload"
+        );
+
         // The rendered frame must carry the reasoning and the final answer.
         let rendered = render_buffer(state, 120, 30);
         assert!(

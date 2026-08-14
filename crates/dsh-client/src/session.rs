@@ -204,7 +204,7 @@ impl SessionState {
             self.record_protocol_error(event);
             return;
         };
-        self.last_turn_end_reason = Some(data.reason);
+        self.last_turn_end_reason = Some(data.reason_label());
         self.turn = None;
         self.step = None;
         self.streaming = None;
@@ -228,9 +228,13 @@ impl SessionState {
         self.messages.push(view);
     }
 
+    /// `assistant/chunk` is a live preview: an unparseable chunk is skipped
+    /// (debug-logged), never a `protocol_error` — the committed
+    /// `assistant/message` is the durable commit point and supersedes the
+    /// preview, so a dropped chunk cannot corrupt reconstruction.
     fn apply_chunk(&mut self, event: &SessionEvent) {
         let Ok(data) = serde_json::from_value::<AssistantChunkEventData>(event.data.clone()) else {
-            self.record_protocol_error(event);
+            tracing::debug!(seq = event.seq, "unparseable assistant/chunk skipped");
             return;
         };
         let stream = self.streaming.get_or_insert_with(|| StreamingState {
@@ -342,8 +346,10 @@ impl SessionState {
 
     fn record_protocol_error(&mut self, event: &SessionEvent) {
         if self.protocol_error.is_none() {
+            let data: String = serde_json::to_string(&event.data).unwrap_or_default();
+            let preview: String = data.chars().take(200).collect();
             self.protocol_error = Some(format!(
-                "malformed {} event at seq {}",
+                "malformed {} event at seq {}: {preview}",
                 event.kind, event.seq
             ));
         }
@@ -461,6 +467,32 @@ mod tests {
         assert_eq!(state.messages[1].reasoning, "thinking…");
         assert_eq!(state.last_turn_end_reason.as_deref(), Some("success"));
         assert_eq!(state.turn, None);
+        assert!(state.streaming.is_none());
+    }
+
+    #[test]
+    fn object_turn_end_reason_yields_kind_label() {
+        // The real wire carries `{"reason": {"kind": "completed"}}`.
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "turn/end",
+            0,
+            json!({"turn": 1, "reason": {"kind": "completed"}}),
+        ));
+        assert_eq!(state.last_turn_end_reason.as_deref(), Some("completed"));
+        assert!(state.protocol_error.is_none());
+    }
+
+    #[test]
+    fn unparseable_chunk_is_skipped_not_malformed() {
+        // A preview chunk with an unknown shape must not flag the log.
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "assistant/chunk",
+            0,
+            json!({"turn": 1, "step": 1, "chunk": {"type": "future-chunk", "x": 1}}),
+        ));
+        assert!(state.protocol_error.is_none());
         assert!(state.streaming.is_none());
     }
 
