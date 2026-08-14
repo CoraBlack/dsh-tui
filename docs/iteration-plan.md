@@ -40,6 +40,16 @@
 | T6-5 | 多会话：`SessionStore` 已支持路由；TUI 维护会话表（本地新建 + bridge 列表），切换 active_session | App 单测 |
 | T6-6 | 集成测试 `tests/m3_sessions.rs`：新会话 → 退出 → 重启 → 列表含旧会话 → 恢复 → 历史逐事件一致 | 集成绿 |
 
+> **T6 完成（2026-08）**：T6-0 resume 路径 B + 审批通道移出日志；T6-1
+> session-query-sqlite + session-title(fallback) 组合；T6-2 bridge
+> `GET /sessions` / `GET /session/{id}` / `POST /resume` / `POST /prompt`
+> （T6-3 并入，HTTP 请求-响应无新事件）；T6-4 Ctrl+R 会话列表视图
+> （j/k/Enter/n/Esc，恢复=拉日志本地 fold）；T6-5 多会话切换；T6-6
+> `m3_sessions.rs` 全链路（重启 → 列表 → 恢复 → 历史逐事件一致 →
+> resume 后续跑）。已知限制：审批过的会话 resume 后历史经
+> `GET /session/{id}` 恢复（live 流不重放历史，见 T6-0 结论）。
+
+
 > **T6-0 结论（2026-08 实测）**：**路径 B**。路径 A 排除：SDK `createSession`
 > → `agents.create` → `sessions.prepare(id)` 只查内存 store、不加载磁盘历史
 > （`packages/core/session/src/index.ts:871`），重启用同 id 只会得到空会话；

@@ -75,7 +75,8 @@ fn read_http_response(stream: TcpStream) -> Result<(u16, String), BridgeError> {
     if !version.starts_with("HTTP/") {
         return Err(BridgeError::Malformed(format!("not HTTP: {status_line:?}")));
     }
-    // Consume headers up to the blank line.
+    // Consume headers; detect chunked framing for body decoding.
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -84,9 +85,34 @@ fn read_http_response(stream: TcpStream) -> Result<(u16, String), BridgeError> {
         if line == "\r\n" || line == "\n" {
             break;
         }
+        if line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
     }
     let mut response_body = String::new();
-    reader.read_to_string(&mut response_body)?;
+    if chunked {
+        loop {
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line)? == 0 {
+                return Err(BridgeError::Malformed("chunked body ended early".into()));
+            }
+            let size = usize::from_str_radix(size_line.trim(), 16)
+                .map_err(|_| BridgeError::Malformed(format!("bad chunk size: {size_line:?}")))?;
+            if size == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; size];
+            reader.read_exact(&mut chunk)?;
+            response_body.push_str(&String::from_utf8_lossy(&chunk));
+            // The chunk's trailing CRLF.
+            let mut trailer = [0u8; 2];
+            reader.read_exact(&mut trailer)?;
+        }
+    } else {
+        reader.read_to_string(&mut response_body)?;
+    }
     Ok((status, response_body))
 }
 
@@ -321,5 +347,15 @@ mod tests {
         let log = read_session_log(port, "s1", Duration::from_secs(5)).unwrap();
         assert_eq!(log.events.len(), 1);
         assert_eq!(log.events[0].kind, "turn/start");
+    }
+
+    #[test]
+    fn chunked_responses_are_decoded() {
+        // "hello" = 5 (0x5), " world" = 6 (0x6), then the 0 terminator.
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let (port, _rx) = scripted_server(raw);
+        let (status, body) = get_json(port, "/sessions", Duration::from_secs(5)).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "hello world");
     }
 }

@@ -170,8 +170,12 @@ export async function apply(ctx) {
               persisted: record.persisted,
               title: titles.get(String(record.header.id))?.title ?? null,
             }))
-            res.writeHead(200, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ sessions }))
+            const payload = JSON.stringify({ sessions })
+            res.writeHead(200, {
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(payload),
+            })
+            res.end(payload)
           } catch (error) {
             res.writeHead(500)
             res.end(error instanceof Error ? error.message : String(error))
@@ -184,8 +188,12 @@ export async function apply(ctx) {
           try {
             const sessionId = decodeURIComponent(req.url.slice('/session/'.length))
             const snapshot = await ctx.sessionQuery.readSession(sessionId)
-            res.writeHead(200, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ session: snapshot.session, events: snapshot.events }))
+            const payload = JSON.stringify({ session: snapshot.session, events: snapshot.events })
+            res.writeHead(200, {
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(payload),
+            })
+            res.end(payload)
           } catch (error) {
             res.writeHead(404)
             res.end(error instanceof Error ? error.message : String(error))
