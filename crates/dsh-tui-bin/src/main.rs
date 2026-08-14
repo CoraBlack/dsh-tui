@@ -158,8 +158,16 @@ fn init_tracing(headless: bool) {
 
 fn build_client_spec(args: &Args) -> Result<dsh_client::RuntimeSpec, ClientError> {
     let mut spec = discover_runtime(args.runtime_dir.as_deref())?;
-    if let Some(config) = &args.config {
-        spec = spec.with_config(config.clone());
+    // Without an explicit --config, prefer the wrapper's bridge composition
+    // (configs/tui.cordis.yml next to the process cwd) so `cargo run` gets
+    // the full TUI feature set; fall back to the harness default (no bridge,
+    // degraded) when the wrapper layout is absent.
+    let config = args.config.clone().or_else(|| {
+        let wrapper = std::path::Path::new("configs/tui.cordis.yml");
+        wrapper.is_file().then(|| wrapper.to_path_buf())
+    });
+    if let Some(config) = config {
+        spec = spec.with_config(config);
     }
     Ok(spec)
 }
@@ -171,6 +179,46 @@ fn init_options(args: &Args) -> InitOptions {
         model: args.model.clone(),
         max_tokens: args.max_tokens,
         session_id: None,
+    }
+}
+
+/// The directory holding the composition's bridge-port file: the parent of
+/// the resolved config (explicit `--config` or the wrapper default), or None
+/// when the harness default composition (no bridge) is in use.
+fn resolve_config_dir(args: &Args) -> Option<std::path::PathBuf> {
+    let config = args.config.clone().or_else(|| {
+        let wrapper = std::path::Path::new("configs/tui.cordis.yml");
+        wrapper.is_file().then(|| wrapper.to_path_buf())
+    });
+    config.and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+}
+
+/// Discovers the bridge's loopback port by polling `config_dir/.bridge-port`
+/// until something listens on the published port or the timeout expires.
+/// The bridge is a child process, so the file may appear after the runtime
+/// spawns; a stale file from a different composition never fakes a bridge
+/// because the port must accept a TCP connection.
+fn discover_bridge_port(
+    config_dir: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Option<u16> {
+    use std::net::{SocketAddr, TcpStream};
+    let file = config_dir?.join(".bridge-port");
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(port) = text.trim().parse::<u16>() {
+                let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+                if TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok()
+                {
+                    return Some(port);
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -306,19 +354,14 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     // app would stay `Booting` and submit would be silently ignored.
     app.mark_connected();
     // Port discovery before any session exists: the bridge publishes its
-    // loopback port to configs/.bridge-port at startup (approval events
-    // refresh it later). A stale file from an earlier run with a different
-    // composition must not fake a live bridge, so the port is only accepted
-    // when something actually listens on it.
-    if let Ok(text) = std::fs::read_to_string("configs/.bridge-port") {
-        if let Ok(port) = text.trim().parse::<u16>() {
-            use std::net::{SocketAddr, TcpStream};
-            use std::time::Duration as StdDuration;
-            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
-            if TcpStream::connect_timeout(&addr, StdDuration::from_millis(200)).is_ok() {
-                app.set_bridge_port(port);
-            }
-        }
+    // loopback port next to the composition file at startup. The bridge is a
+    // child process, so poll until it listens (a stale file from an earlier
+    // run with a different composition must not fake a live bridge).
+    let config_dir = resolve_config_dir(&args);
+    if let Some(port) =
+        discover_bridge_port(config_dir.as_deref(), std::time::Duration::from_secs(3))
+    {
+        app.set_bridge_port(port);
     }
     let mut conversation = ConversationView::new();
     let mut input = InputView::new();
@@ -356,7 +399,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     TermResult::Submit => submit_requested = true,
                     TermResult::Approve => answer_pending_approval(&mut app, true),
                     TermResult::Reject => answer_pending_approval(&mut app, false),
-                    TermResult::ToggleList => refresh_session_list(&mut app, &mut session_list),
+                    TermResult::ToggleList => {
+                        refresh_session_list(&mut app, &mut session_list, config_dir.as_deref())
+                    }
                     TermResult::Restore => {
                         if let Some(port) = app.bridge_port() {
                             if let Some(selected) = session_list.selected_session() {
@@ -569,10 +614,22 @@ enum TermResult {
     Continue,
 }
 
-/// Refreshes the session list from the bridge and opens the overlay.
-fn refresh_session_list(app: &mut App, session_list: &mut SessionListView) {
+/// Refreshes the session list from the bridge and opens the overlay. If the
+/// bridge port is not known yet (slow child startup), rediscover it first.
+fn refresh_session_list(
+    app: &mut App,
+    session_list: &mut SessionListView,
+    config_dir: Option<&std::path::Path>,
+) {
+    if app.bridge_port().is_none() {
+        if let Some(port) = discover_bridge_port(config_dir, std::time::Duration::from_secs(1)) {
+            app.set_bridge_port(port);
+        }
+    }
     let Some(port) = app.bridge_port() else {
-        app.message = Some("no bridge: session list unavailable".into());
+        app.message = Some(
+            "no bridge: session list unavailable (run with --config configs/tui.cordis.yml)".into(),
+        );
         return;
     };
     match list_sessions(port, std::time::Duration::from_secs(10)) {
@@ -889,5 +946,43 @@ fn handle_terminal_event(
             input.feed(event);
             TermResult::Continue
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_bridge_port_accepts_a_live_port() {
+        let dir = std::env::temp_dir().join(format!("dsh-bridge-disc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(dir.join(".bridge-port"), port.to_string()).unwrap();
+        let found = discover_bridge_port(Some(&dir), std::time::Duration::from_secs(1));
+        assert_eq!(found, Some(port));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn discover_bridge_port_rejects_a_dead_port() {
+        let dir = std::env::temp_dir().join(format!("dsh-bridge-dead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Bind then drop: nothing listens here anymore.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        std::fs::write(dir.join(".bridge-port"), port.to_string()).unwrap();
+        let found = discover_bridge_port(Some(&dir), std::time::Duration::from_millis(400));
+        assert_eq!(found, None, "dead port must not fake a bridge");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn discover_bridge_port_returns_none_without_a_file() {
+        let found = discover_bridge_port(None, std::time::Duration::from_millis(100));
+        assert_eq!(found, None);
     }
 }
