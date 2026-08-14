@@ -8,6 +8,7 @@
 pub mod app;
 pub mod commands;
 pub mod keys;
+pub mod markdown;
 pub mod sanitize;
 pub mod theme;
 pub mod views;

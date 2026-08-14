@@ -18,6 +18,8 @@ pub enum Role {
     User,
     /// Tool call accent.
     Tool,
+    /// Inline code and fenced code blocks.
+    Code,
     /// Approvals / warnings.
     Warning,
     /// Selection / cursor.
@@ -69,6 +71,7 @@ pub fn resolve(mode: ThemeMode, role: Role, no_color: bool) -> Color {
         (ThemeMode::Dark, Role::Assistant) => Color::Green,
         (ThemeMode::Dark, Role::User) => Color::Cyan,
         (ThemeMode::Dark, Role::Tool) => Color::Yellow,
+        (ThemeMode::Dark, Role::Code) => Color::Cyan,
         (ThemeMode::Dark, Role::Warning) => Color::Red,
         (ThemeMode::Dark, Role::Selected) => Color::Yellow,
         (ThemeMode::Dark, Role::Dim) => Color::DarkGray,
@@ -77,6 +80,7 @@ pub fn resolve(mode: ThemeMode, role: Role, no_color: bool) -> Color {
         (ThemeMode::Light, Role::Assistant) => Color::Green,
         (ThemeMode::Light, Role::User) => Color::Blue,
         (ThemeMode::Light, Role::Tool) => Color::Yellow,
+        (ThemeMode::Light, Role::Code) => Color::DarkGray,
         (ThemeMode::Light, Role::Warning) => Color::Red,
         (ThemeMode::Light, Role::Selected) => Color::Blue,
         (ThemeMode::Light, Role::Dim) => Color::Gray,
@@ -115,6 +119,11 @@ mod tests {
         assert_eq!(resolve(ThemeMode::Light, Role::User, false), Color::Blue);
         assert_eq!(resolve(ThemeMode::Dark, Role::Dim, false), Color::DarkGray);
         assert_eq!(resolve(ThemeMode::Light, Role::Dim, false), Color::Gray);
+        assert_eq!(resolve(ThemeMode::Dark, Role::Code, false), Color::Cyan);
+        assert_eq!(
+            resolve(ThemeMode::Light, Role::Code, false),
+            Color::DarkGray
+        );
     }
 
     #[test]

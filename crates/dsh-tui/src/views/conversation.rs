@@ -495,8 +495,20 @@ impl ConversationView {
                 )));
             }
         }
-        for text_line in message.text.lines() {
-            lines.push(Line::from(Span::raw(crate::sanitize::sanitize(text_line))));
+        if message.role == "assistant" {
+            // Assistant bodies get light markdown: fenced code blocks,
+            // inline `code`, and **bold**.
+            let base = Style::default();
+            let code_style = Style::default().fg(theme.color(Role::Code));
+            lines.extend(crate::markdown::render_body(
+                &crate::sanitize::sanitize(&message.text),
+                base,
+                code_style,
+            ));
+        } else {
+            for text_line in message.text.lines() {
+                lines.push(Line::from(Span::raw(crate::sanitize::sanitize(text_line))));
+            }
         }
         (lines, fold_line)
     }
@@ -806,6 +818,32 @@ mod tests {
         );
         assert!(joined.contains(USER_TAG));
         assert!(joined.contains(ASSISTANT_TAG));
+    }
+
+    #[test]
+    fn assistant_markdown_renders_code_blocks() {
+        let mut state = SessionState::new("s1".into());
+        apply(&mut state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            &mut state,
+            "assistant/message",
+            1,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "a1", "role": "assistant",
+                "content": [{"type": "text", "text": "see:\n```rust\nfn main() {}\n```\nbye"}],
+                "source": {"kind": "model", "provider": "p", "model": "m"}
+            }}),
+        );
+        let lines = render(Some(&state), 80, 24);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("```rust"),
+            "lang marker missing: {joined:?}"
+        );
+        assert!(
+            joined.contains("fn main() {}"),
+            "code line missing: {joined:?}"
+        );
     }
 
     #[test]
