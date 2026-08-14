@@ -1,0 +1,18 @@
+# Example TUI settings section — copy the `tui:` block into your dsh
+# settings document ($DSH_HOME/settings.yaml, default ~/.dsh/settings.yaml;
+# .yml and .json work too), or point $DSH_TUI_CONFIG at a standalone file
+# containing just this block. Precedence: CLI flags > environment variables
+# > this file > built-in defaults.
+tui:
+  # Provider route for fresh and resumed sessions.
+  provider: deepseek-official
+  # Model name for fresh and resumed sessions.
+  model: deepseek-v4-flash
+  # Optional output-token cap (same as --max-tokens).
+  maxTokens: 8192
+  # Palette mode (DSH_THEME still wins).
+  theme: dark
+  # Session working directory (same as --cwd).
+  cwd: .
+  # Runtime cordis.yml (same as --config).
+  # config: configs/tui.cordis.yml

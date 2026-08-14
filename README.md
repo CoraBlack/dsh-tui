@@ -69,6 +69,10 @@ TUI 键位：`Enter` 发送（空输入且有工具卡片时展开最近卡片�
 
 环境变量：`DSH_THEME=light|dark`（默认 dark）、`NO_COLOR=1`（禁用颜色）、`DSH_SESSION_ROOT`（会话持久化目录，默认 `./.sessions`）、`DSH_CWD`（bash/fs 工作目录）、`DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`。未设置 `DEEPSEEK_API_KEY` 时 TUI 启动会强制进入密钥输入界面（掩码显示，`Enter` 确认、`Esc` 退出，密钥仅注入本次运行的 runtime）。
 
+### 配置文件（原生支持 dsh settings）
+
+TUI 原生读取 dsh 的 settings 文档——`$DSH_HOME/settings.yaml`（默认 `~/.dsh/settings.yaml`，`.yml`/`.json` 亦可）的顶层 `tui:` section（与 dsh 其他 settings namespace 同构）；`$DSH_TUI_CONFIG` 可指向独立文档。支持项：`provider`、`model`、`maxTokens`、`theme`（dark|light）、`cwd`、`config`。优先级：CLI 参数 > 环境变量 > 配置文件 > 内置默认。示例见 `configs/settings.example.yaml`；文档损坏时报错并忽略（继续用默认值）。
+
 ### 本机沙箱注意事项
 
 本机（DSH 沙箱）封锁 schannel TLS，cargo/git 无法直连外网。仓库内已配置 workaround：

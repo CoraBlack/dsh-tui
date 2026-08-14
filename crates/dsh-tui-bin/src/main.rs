@@ -45,6 +45,21 @@ struct Args {
     max_tokens: Option<u64>,
     prompt: String,
     headless: bool,
+    /// Palette mode: `DSH_THEME` wins, then the dsh settings `tui.theme`.
+    theme: dsh_tui::ThemeMode,
+}
+
+/// The raw CLI arguments before the settings-document merge: `None` means
+/// "not given on the command line", so config-file values can fill in.
+struct CliArgs {
+    runtime_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    provider: Option<String>,
+    model: Option<String>,
+    max_tokens: Option<u64>,
+    prompt: String,
+    headless: bool,
 }
 
 fn usage() -> String {
@@ -67,12 +82,12 @@ OPTIONS:
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args {
+    let mut args = CliArgs {
         runtime_dir: None,
         config: None,
-        cwd: std::env::current_dir().map_err(|e| format!("current dir: {e}"))?,
-        provider: DEFAULT_PROVIDER.into(),
-        model: DEFAULT_MODEL.into(),
+        cwd: None,
+        provider: None,
+        model: None,
         max_tokens: None,
         prompt: DEFAULT_PROMPT.into(),
         headless: false,
@@ -89,9 +104,9 @@ fn parse_args() -> Result<Args, String> {
             "--config" => {
                 args.config = Some(PathBuf::from(it.next().ok_or("--config needs a value")?))
             }
-            "--cwd" => args.cwd = PathBuf::from(it.next().ok_or("--cwd needs a value")?),
-            "--provider" => args.provider = it.next().ok_or("--provider needs a value")?,
-            "--model" => args.model = it.next().ok_or("--model needs a value")?,
+            "--cwd" => args.cwd = Some(PathBuf::from(it.next().ok_or("--cwd needs a value")?)),
+            "--provider" => args.provider = Some(it.next().ok_or("--provider needs a value")?),
+            "--model" => args.model = Some(it.next().ok_or("--model needs a value")?),
             "--max-tokens" => {
                 let v = it.next().ok_or("--max-tokens needs a value")?;
                 args.max_tokens = Some(
@@ -104,7 +119,51 @@ fn parse_args() -> Result<Args, String> {
             other => args.prompt = other.to_string(),
         }
     }
-    Ok(args)
+    // Merge the dsh settings document (`$DSH_HOME/settings.yaml`, `tui:`
+    // section; `$DSH_TUI_CONFIG` overrides the document path). CLI wins over
+    // config, config wins over built-in defaults; a malformed document is
+    // reported and ignored.
+    let tui_config = match dsh_tui::TuiConfig::load() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("warning: TUI settings ignored: {e}");
+            dsh_tui::TuiConfig::default()
+        }
+    };
+    let theme = if std::env::var("DSH_THEME").is_ok() {
+        dsh_tui::theme::mode_from_background()
+    } else {
+        match tui_config.theme.as_deref() {
+            Some("light") => dsh_tui::ThemeMode::Light,
+            Some("dark") | None => dsh_tui::ThemeMode::Dark,
+            Some(other) => {
+                eprintln!("warning: unknown tui.theme in settings: {other:?}");
+                dsh_tui::ThemeMode::Dark
+            }
+        }
+    };
+    Ok(Args {
+        runtime_dir: args.runtime_dir,
+        config: args.config.or(tui_config.config),
+        cwd: args.cwd.or(tui_config.cwd).unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|e| {
+                eprintln!("warning: current dir unavailable: {e}; using '.'");
+                PathBuf::from(".")
+            })
+        }),
+        provider: args
+            .provider
+            .or(tui_config.provider)
+            .unwrap_or_else(|| DEFAULT_PROVIDER.into()),
+        model: args
+            .model
+            .or(tui_config.model)
+            .unwrap_or_else(|| DEFAULT_MODEL.into()),
+        max_tokens: args.max_tokens.or(tui_config.max_tokens),
+        prompt: args.prompt,
+        headless: args.headless,
+        theme,
+    })
 }
 
 #[tokio::main]
@@ -420,6 +479,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     });
 
     let mut app = App::new();
+    // Palette mode: DSH_THEME > settings tui.theme > dark (resolved in
+    // parse_args); App::new only knows the env, so apply the merged value.
+    app.theme_mode = args.theme;
     // The runtime emits no events before the first prompt; without this the
     // app would stay `Booting` and submit would be silently ignored.
     app.mark_connected();
