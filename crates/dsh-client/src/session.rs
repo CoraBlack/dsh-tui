@@ -61,6 +61,9 @@ pub struct ToolCallView {
     pub arguments: String,
     pub turn: u64,
     pub step: u64,
+    /// Seq of the `tool/call` event — the timeline anchor that interleaves
+    /// the card with messages in the conversation view.
+    pub seq: u64,
     /// Attached when the matching `tool/result` arrives.
     pub result_text: Option<String>,
     /// Internal failure identity, when the tool reported one.
@@ -99,6 +102,9 @@ impl StreamingState {
                         arguments: String::new(),
                         turn: self.turn,
                         step: self.step,
+                        // Streaming previews never render as cards; the seq
+                        // is populated when the committed tool/call arrives.
+                        seq: 0,
                         result_text: None,
                         result_error: None,
                     });
@@ -295,6 +301,7 @@ impl SessionState {
                 arguments: data.arguments,
                 turn: data.turn,
                 step: data.step,
+                seq: event.seq,
                 result_text: None,
                 result_error: None,
             },
@@ -756,6 +763,7 @@ mod tests {
         let call = state.tool_calls.get("call-9").expect("tool call kept");
         assert_eq!(call.name, "ask_user_question");
         assert_eq!(call.result_text.as_deref(), Some("answers delivered"));
+        assert_eq!(call.seq, 0, "tool/call seq anchors the timeline");
         assert!(state.reconstruction_ok());
     }
 

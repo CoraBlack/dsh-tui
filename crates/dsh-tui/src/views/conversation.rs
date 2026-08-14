@@ -36,7 +36,9 @@ pub struct ConversationView {
 
 impl ConversationView {
     /// Builds the full (unwrapped) line list for one session's fold state,
-    /// honoring the expanded-tool-card set.
+    /// honoring the expanded-tool-card set. Messages and completed tool
+    /// cards are interleaved by event seq, so a card appears right after
+    /// the assistant message that requested the call.
     fn conversation_lines(
         &self,
         state: &SessionState,
@@ -50,20 +52,32 @@ impl ConversationView {
             )));
             return lines;
         }
-        for message in &state.messages {
-            lines.extend(self.message_lines(message, theme));
+        // (seq, rendered lines) timeline: messages at their commit seq, tool
+        // cards at their tool/call seq, then flattened in order.
+        let mut timeline: Vec<(u64, Vec<Line<'static>>)> = state
+            .messages
+            .iter()
+            .map(|message| (message.seq, self.message_lines(message, theme)))
+            .collect();
+        timeline.extend(
+            state
+                .tool_calls
+                .values()
+                .filter(|call| call.result_text.is_some())
+                .map(|call| {
+                    (
+                        call.seq,
+                        tool_card_lines(call, self.expanded_tools.contains(&call.call_id), theme),
+                    )
+                }),
+        );
+        timeline.sort_by_key(|(seq, _)| *seq);
+        for (_, block) in timeline {
+            lines.extend(block);
         }
         if let Some(stream) = &state.streaming {
             lines.extend(streaming_lines(stream, theme));
         }
-        let tool_lines = state
-            .tool_calls
-            .values()
-            .filter(|call| call.result_text.is_some())
-            .flat_map(|call| {
-                tool_card_lines(call, self.expanded_tools.contains(&call.call_id), theme)
-            });
-        lines.extend(tool_lines);
         lines
     }
 
@@ -477,6 +491,70 @@ mod tests {
             "turn/end",
             3,
             json!({"turn": 1, "reason": "success"}),
+        );
+    }
+
+    #[test]
+    fn tool_card_interleaves_between_messages_by_seq() {
+        // Timeline: user (seq 0) -> assistant (seq 2) -> tool/call (seq 3)
+        // -> tool/result (seq 4) -> user2 (seq 5). The card must appear
+        // after the assistant message and BEFORE user2, not at the end.
+        let mut state = SessionState::new("s1".into());
+        apply(
+            &mut state,
+            "user/message",
+            0,
+            json!({
+                "id": "u1", "role": "user",
+                "content": [{"type": "text", "text": "run it"}],
+                "source": {"kind": "user"}
+            }),
+        );
+        apply(
+            &mut state,
+            "assistant/message",
+            2,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "a1", "role": "assistant",
+                "content": [{"type": "text", "text": "calling bash"}],
+                "source": {"kind": "model", "provider": "p", "model": "m"}
+            }}),
+        );
+        apply(
+            &mut state,
+            "tool/call",
+            3,
+            json!({"turn": 1, "step": 2, "callId": "c1", "name": "bash", "arguments": "{\"command\":\"ls\"}"}),
+        );
+        apply(
+            &mut state,
+            "tool/result",
+            4,
+            json!({"turn": 1, "step": 2, "message": {
+                "id": "tr1", "role": "tool",
+                "content": [{"type": "tool-result", "toolCallId": "c1",
+                    "content": [{"type": "text", "text": "file.txt"}]}],
+                "source": {"kind": "tool", "toolName": "bash"}
+            }}),
+        );
+        apply(
+            &mut state,
+            "user/message",
+            5,
+            json!({
+                "id": "u2", "role": "user",
+                "content": [{"type": "text", "text": "and now this"}],
+                "source": {"kind": "user"}
+            }),
+        );
+        let rendered = render(Some(&state), 80, 24);
+        let joined = rendered.join("\n");
+        let assistant_pos = joined.find("calling bash").expect("assistant text");
+        let card_pos = joined.find("file.txt").expect("tool card");
+        let user2_pos = joined.find("and now this").expect("second user text");
+        assert!(
+            assistant_pos < card_pos && card_pos < user2_pos,
+            "card must sit between assistant and the next user message: {joined:?}"
         );
     }
 
