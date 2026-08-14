@@ -62,7 +62,6 @@ mod tests {
     fn request(tool: &str, reason: Option<&str>) -> TuiApprovalRequestView {
         TuiApprovalRequestView {
             interaction_id: "tui-1".into(),
-            port: 49152,
             tool_name: tool.into(),
             call_id: None,
             reason: reason.map(str::to_string),

@@ -161,11 +161,10 @@ impl App {
         removed
     }
 
-    /// The bridge's loopback port, from the startup discovery file or an
-    /// approval event.
+    /// The bridge's loopback port, discovered at startup from
+    /// `configs/.bridge-port`.
     pub fn bridge_port(&self) -> Option<u16> {
         self.bridge_port
-            .or_else(|| self.active_state().and_then(|state| state.bridge_port))
     }
 
     /// Records the bridge port discovered at startup (read from
@@ -332,14 +331,13 @@ mod tests {
         assert!(!app.dirty);
     }
 
-    fn approval_notification(seq: u64) -> ClientEvent {
+    fn approval_notification(seq: u64, id: &str, tool: &str) -> ClientEvent {
         ClientEvent::SessionEvent(SessionEventNotification {
             session_id: "s1".into(),
             event: serde_json::from_value(json!({
-                "type": "tui/approval-request", "seq": seq, "time": seq,
+                "type": "approval/asked", "seq": seq, "time": seq,
                 "data": {
-                    "interactionId": "tui-1", "port": 49152, "sessionId": "s1",
-                    "toolName": "bash", "callId": null, "reason": "escalate"
+                    "id": id, "toolName": tool, "callId": null, "reason": "escalate"
                 }
             }))
             .unwrap(),
@@ -349,25 +347,15 @@ mod tests {
     #[test]
     fn approvals_surface_in_arrival_order_and_can_be_taken() {
         let mut app = App::new();
-        app.apply_client_event(approval_notification(0));
-        app.apply_client_event(ClientEvent::SessionEvent(SessionEventNotification {
-            session_id: "s1".into(),
-            event: serde_json::from_value(json!({
-                "type": "tui/approval-request", "seq": 1, "time": 1,
-                "data": {
-                    "interactionId": "tui-2", "port": 49152, "sessionId": "s1",
-                    "toolName": "fs", "callId": null, "reason": null
-                }
-            }))
-            .unwrap(),
-        }));
+        app.apply_client_event(approval_notification(0, "a1", "bash"));
+        app.apply_client_event(approval_notification(1, "a2", "fs"));
         let approvals = app.active_approvals();
         assert_eq!(approvals.len(), 2);
-        assert_eq!(approvals[0].interaction_id, "tui-1");
+        assert_eq!(approvals[0].interaction_id, "a1");
         assert_eq!(approvals[1].tool_name, "fs");
 
-        let taken = app.take_approval("tui-1").expect("taken approval");
-        assert_eq!(taken.port, 49152);
+        let taken = app.take_approval("a1").expect("taken approval");
+        assert_eq!(taken.interaction_id, "a1");
         assert_eq!(app.active_approvals().len(), 1);
         assert!(app.take_approval("ghost").is_none());
     }
@@ -375,7 +363,7 @@ mod tests {
     #[test]
     fn approvals_do_not_break_reconstruction() {
         let mut app = App::new();
-        app.apply_client_event(approval_notification(0));
+        app.apply_client_event(approval_notification(0, "a1", "bash"));
         assert!(app.active_state().unwrap().reconstruction_ok());
         assert!(app.active_state().unwrap().protocol_error.is_none());
     }

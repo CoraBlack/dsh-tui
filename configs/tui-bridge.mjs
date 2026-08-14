@@ -175,19 +175,19 @@ export async function apply(ctx) {
   writeFileSync(fileURLToPath(new URL('./.bridge-port', import.meta.url)), String(port))
 
   // Terminal answerer: the approval seam's waterfall listener chain stops
-  // here (no next() call) for every request in this runtime.
+  // here (no next() call) for every request in this runtime. The correlation
+  // id is the harness's OWN approval id (the last `approval/asked` in the
+  // session log — the service appends it before dispatching the waterfall),
+  // so NO wrapper event is written to the session log and resumed sessions
+  // stay readable.
   const answerer = async (req, next) => {
     const session = req.agent.session
-    const interactionId = `tui-${randomUUID()}`
+    const asked = [...session.events].reverse().find((event) => event.type === 'approval/asked')
+    if (asked === undefined) {
+      throw new Error('approval/request without a preceding approval/asked')
+    }
+    const interactionId = String(asked.data.id)
     const outcome = new Promise((resolve) => pending.set(interactionId, resolve))
-    session.append('tui/approval-request', {
-      interactionId,
-      port,
-      sessionId: String(session.id),
-      toolName: req.toolName,
-      callId: req.callId ?? null,
-      reason: req.reason ?? null,
-    })
     return outcome
   }
   ctx.on('approval/request', answerer)

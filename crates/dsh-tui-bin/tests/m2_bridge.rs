@@ -64,10 +64,11 @@ async fn m2_bridge_approval_roundtrip() {
         let mut app = App::new();
         app.mark_connected();
 
-        // The bridge broadcasts its loopback port as a session event.
+        // The bridge publishes its loopback port at startup.
         let port = wait_for_bridge_port(Duration::from_secs(30)).await;
 
-        // Fold events until the bridge approval request surfaces.
+        // Fold events until the approval request surfaces (as the known
+        // approval/asked event).
         let approval = loop {
             let Some(event) = client.next_event().await else {
                 panic!("event stream closed before approval request");
@@ -79,16 +80,11 @@ async fn m2_bridge_approval_roundtrip() {
             }
         };
         assert_eq!(approval.tool_name, "todo_write");
-        assert_eq!(approval.port, port);
+        assert_eq!(approval.interaction_id.len(), 36, "harness approval id");
 
         // Answer allow over the bridge; the seam records the audit outcome.
-        answer_approval(
-            approval.port,
-            &approval.interaction_id,
-            true,
-            Duration::from_secs(5),
-        )
-        .expect("answer approval");
+        answer_approval(port, &approval.interaction_id, true, Duration::from_secs(5))
+            .expect("answer approval");
         app.take_approval(&approval.interaction_id);
 
         let mut saw_decided = false;

@@ -57,10 +57,13 @@
 > **关键发现（resume 前必须修）**：wrapper 自定义事件（`tui/bridge-ready`、
 > `tui/approval-request`）写入 session 日志后，resume 读侧拒绝未知类型
 > （`session-persistence/src/coordinator.ts:1061`，`ignorable` 标记 `session.append`
-> 不暴露、vender 不可改）→ **含 wrapper 事件的日志无法 resume**。已移除
-> `tui/bridge-ready` 广播，端口发现改回 `configs/.bridge-port` 启动文件
-> （TUI 启动读一次 + 审批事件刷新）。`tui/approval-request` 仍写入（T5 通道），
-> 因此**审批过的会话暂不可 resume** —— 待 T6-3 改纯 HTTP/已知事件通道后消除。
+> 不暴露、vender 不可改）→ **含 wrapper 事件的日志无法 resume**。已消除：
+> ① 移除 `tui/bridge-ready` 广播，端口发现改回 `configs/.bridge-port` 启动文件
+> （TUI 启动读一次）；② bridge answerer 不再 append `tui/approval-request`，
+> 改用 harness 自己的 `approval/asked` id 作为 HTTP 关联键（service 在
+> dispatch `approval/request` 前已 append，answerer 从 `session.events` 读取）——
+> **session 日志零 wrapper 事件**，审批过的会话也可 resume
+> （`tests/t6_resume_approval.rs` 验证）。
 
 
 ## T7 提问桥（ask-user）

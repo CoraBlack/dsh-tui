@@ -420,11 +420,17 @@ enum TermResult {
 }
 
 /// Answers the first pending bridge approval and clears it from the app.
+/// The bridge port comes from startup discovery (`App::bridge_port`), not
+/// from the approval event (the event carries no wrapper fields).
 fn answer_pending_approval(app: &mut App, allow: bool) {
+    let Some(port) = app.bridge_port() else {
+        app.message = Some("no bridge: cannot answer approval".into());
+        return;
+    };
     if let Some(first) = app.active_approvals().into_iter().next() {
         let interaction_id = first.interaction_id.clone();
         match answer_approval(
-            first.port,
+            port,
             &first.interaction_id,
             allow,
             std::time::Duration::from_secs(5),
