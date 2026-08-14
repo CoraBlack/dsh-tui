@@ -159,6 +159,54 @@ pub fn bridge_port_file() -> PathBuf {
     wrapper_root().join("configs/.bridge-port")
 }
 
+/// One held bridge-port lock; the lock file is removed on drop.
+#[allow(dead_code)]
+pub struct BridgeLock(PathBuf);
+
+impl Drop for BridgeLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Serializes runtime-spawning tests: every spawned bridge publishes its
+/// port to the same `configs/.bridge-port` path, so concurrent tests (cargo
+/// runs test binaries and test fns in parallel) would read each other's
+/// ports. Locks are file-based because the tests span processes. A lock
+/// older than `BRIDGE_LOCK_STALE` was left by a killed process and is
+/// stolen; otherwise waits up to `timeout` for the current holder.
+#[allow(dead_code)]
+pub async fn acquire_bridge_lock(timeout: Duration) -> BridgeLock {
+    const BRIDGE_LOCK_STALE: Duration = Duration::from_secs(300);
+    let path = bridge_port_file().with_extension("port.lock");
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return BridgeLock(path),
+            Err(_) => {
+                let stale = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age > BRIDGE_LOCK_STALE);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "bridge lock not released within {timeout:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
 /// Polls the bridge port file until the bridge announces its loopback port.
 #[allow(dead_code)]
 pub async fn wait_for_bridge_port(timeout: Duration) -> u16 {

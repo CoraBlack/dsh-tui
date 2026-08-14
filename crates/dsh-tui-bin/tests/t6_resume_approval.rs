@@ -9,8 +9,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
-    wait_for_bridge_port, wrapper_root, MockSpec,
+    acquire_bridge_lock, bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm,
+    temp_session_root, wait_for_bridge_port, wrapper_root, MockSpec,
 };
 use dsh_client::{answer_approval, post_json, HarnessClient, InitOptions};
 use dsh_tui::App;
@@ -38,6 +38,10 @@ async fn t6_resume_with_approval_history_stays_resumable() {
         );
         return;
     }
+
+    // Serialize against other runtime-spawning tests: every bridge publishes
+    // its port to the same configs/.bridge-port file.
+    let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
 
     // The model calls todo_write once (approval); the follow-up request then
     // completes normally. --repeat-last serves the resumed follow-up.

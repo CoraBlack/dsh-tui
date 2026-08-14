@@ -412,8 +412,41 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                                 ) {
                                     Ok(log) => {
                                         app.restore_session_log(&selected.id, &log.events);
-                                        app.message =
-                                            Some(format!("restored {}", selected.id));
+                                        // Resume the session on the runtime:
+                                        // without this the SDK server would
+                                        // create a NEW session for the next
+                                        // prompt and the reply would never
+                                        // appear in this conversation.
+                                        let body =
+                                            json!({ "sessionId": selected.id }).to_string();
+                                        match post_json(
+                                            port,
+                                            "/resume",
+                                            &body,
+                                            std::time::Duration::from_secs(30),
+                                        ) {
+                                            // 200: loaded from persistence;
+                                            // 409: already live.
+                                            Ok((status, _))
+                                                if status == 200 || status == 409 =>
+                                            {
+                                                app.set_resumed_session(&selected.id);
+                                                app.message = Some(format!(
+                                                    "restored {}",
+                                                    selected.id
+                                                ));
+                                            }
+                                            Ok((status, body)) => {
+                                                app.message = Some(format!(
+                                                    "restore failed: {status} {body}"
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                app.message = Some(format!(
+                                                    "restore failed: {e}"
+                                                ));
+                                            }
+                                        }
                                     }
                                     Err(e) => {
                                         app.message = Some(format!("restore failed: {e}"));
@@ -425,6 +458,7 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     }
                     TermResult::NewSession => {
                         app.close_session_list();
+                        app.clear_resumed_session();
                         app.message = Some("type a prompt to start a new session".into());
                     }
                     TermResult::QuestionMove { dq, do_ } => {
@@ -731,7 +765,8 @@ fn answer_pending_approval(app: &mut App, allow: bool) {
 fn interrupt_or_quit(app: &mut App, client: &HarnessClient) -> bool {
     match app.interrupt_action() {
         InterruptAction::Cancel { port } => {
-            let body = json!({ "sessionId": client.session_id() }).to_string();
+            let body =
+                json!({ "sessionId": app.action_session_id(client.session_id()) }).to_string();
             match post_json(port, "/cancel", &body, std::time::Duration::from_secs(5)) {
                 Ok((status, _)) if (200..300).contains(&status) => {
                     app.mark_cancel_requested();
@@ -773,7 +808,11 @@ async fn handle_submit(
                 app.message = Some("no bridge: /policy unavailable".into());
                 return Ok(());
             };
-            let body = json!({ "sessionId": client.session_id(), "policy": policy }).to_string();
+            let body = json!({
+                "sessionId": app.action_session_id(client.session_id()),
+                "policy": policy,
+            })
+            .to_string();
             match post_json(port, "/policy", &body, std::time::Duration::from_secs(5)) {
                 Ok((status, _)) if (200..300).contains(&status) => {
                     app.message = Some(format!("policy set to {policy_label}"));
@@ -790,8 +829,34 @@ async fn handle_submit(
             app.message = Some(format!("unknown command: {text} (try /help)"));
         }
         None => {
-            client.prompt(text).await?;
-            app.message = Some("queued".into());
+            if app.resumed_session.is_some() {
+                // A restored session's prompts go through the bridge so they
+                // land on the resumed live agent (the SDK server does not
+                // know the session id).
+                let Some(port) = app.bridge_port() else {
+                    app.message = Some("no bridge: cannot prompt restored session".into());
+                    return Ok(());
+                };
+                let body = json!({
+                    "sessionId": app.action_session_id(client.session_id()),
+                    "text": text,
+                })
+                .to_string();
+                match post_json(port, "/prompt", &body, std::time::Duration::from_secs(10)) {
+                    Ok((status, _)) if (200..300).contains(&status) => {
+                        app.message = Some("queued".into());
+                    }
+                    Ok((status, body)) => {
+                        app.message = Some(format!("prompt failed: {status} {body}"));
+                    }
+                    Err(e) => {
+                        app.message = Some(format!("prompt failed: {e}"));
+                    }
+                }
+            } else {
+                client.prompt(text).await?;
+                app.message = Some("queued".into());
+            }
         }
     }
     Ok(())

@@ -61,6 +61,12 @@ pub struct App {
     /// The session-list overlay is showing; the loop routes j/k/Enter/n to
     /// the list view instead of the editor.
     pub session_list_open: bool,
+    /// The session id the runtime resumed through the bridge. Prompts,
+    /// cancel, and policy for it must go through bridge endpoints: the SDK
+    /// server does not know the session (it was loaded from persistence, not
+    /// created by the server), so a `session/prompt` for it would spin up a
+    /// fresh session instead of continuing this one.
+    pub resumed_session: Option<String>,
     /// Active palette mode (DSH_THEME env, default dark).
     pub theme_mode: crate::theme::ThemeMode,
     /// Whether the environment opts out of color (NO_COLOR convention).
@@ -78,6 +84,7 @@ impl App {
             cancel_requested: false,
             bridge_port: None,
             session_list_open: false,
+            resumed_session: None,
             theme_mode: crate::theme::mode_from_background(),
             no_color: crate::theme::no_color_from_env(),
         }
@@ -197,6 +204,26 @@ impl App {
             self.session_list_open = false;
             self.dirty = true;
         }
+    }
+
+    /// Records the session the runtime resumed through the bridge; subsequent
+    /// user actions for it go through bridge endpoints.
+    pub fn set_resumed_session(&mut self, session_id: &str) {
+        self.resumed_session = Some(session_id.to_string());
+        self.dirty = true;
+    }
+
+    /// Drops the resumed-session routing; a fresh session takes over.
+    pub fn clear_resumed_session(&mut self) {
+        if self.resumed_session.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// The session id user actions (prompt, cancel, policy) target: the
+    /// resumed session when one is active, else the SDK client's own id.
+    pub fn action_session_id<'a>(&'a self, client_session_id: &'a str) -> &'a str {
+        self.resumed_session.as_deref().unwrap_or(client_session_id)
     }
 
     /// Restores a fetched session log: folds every event into the store and
@@ -544,5 +571,25 @@ mod tests {
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].text, "old");
         assert!(state.reconstruction_ok());
+    }
+
+    #[test]
+    fn resumed_session_routes_actions_until_cleared() {
+        let mut app = App::new();
+        assert_eq!(app.action_session_id("client-1"), "client-1");
+        app.set_resumed_session("restored-2");
+        assert!(app.dirty);
+        assert_eq!(app.action_session_id("client-1"), "restored-2");
+        app.mark_clean();
+        app.clear_resumed_session();
+        assert!(app.dirty, "clearing an active resumed session marks dirty");
+        assert_eq!(app.action_session_id("client-1"), "client-1");
+        app.mark_clean();
+        app.clear_resumed_session();
+        assert!(
+            !app.dirty,
+            "clear without a resumed session must not mark dirty"
+        );
+        assert_eq!(app.action_session_id("client-1"), "client-1");
     }
 }

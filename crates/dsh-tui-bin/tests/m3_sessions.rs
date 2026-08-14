@@ -8,8 +8,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
-    wait_for_bridge_port, wrapper_root, MockSpec,
+    acquire_bridge_lock, bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm,
+    temp_session_root, wait_for_bridge_port, wrapper_root, MockSpec,
 };
 use dsh_client::{list_sessions, post_json, read_session_log, HarnessClient, InitOptions};
 use dsh_tui::App;
@@ -56,6 +56,10 @@ async fn m3_sessions_list_resume_and_history_match() {
         );
         return;
     }
+
+    // Serialize against other runtime-spawning tests: every bridge publishes
+    // its port to the same configs/.bridge-port file.
+    let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
 
     let (mut mock, mock_base_url) = spawn_mock_llm(&MockSpec {
         sequence: "success".into(),

@@ -9,8 +9,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
-    MockSpec,
+    acquire_bridge_lock, bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm,
+    temp_session_root, MockSpec,
 };
 use dsh_client::{ClientEvent, HarnessClient, InitOptions};
 use dsh_tui::{App, InterruptAction};
@@ -35,6 +35,10 @@ async fn m5_no_bridge_conversation_works_and_interactions_degrade() {
         );
         return;
     }
+    // Serialize against other runtime-spawning tests: every bridge publishes
+    // its port to the same configs/.bridge-port file, which would otherwise
+    // overwrite the stale port planted below.
+    let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
     // A stale bridge-port file from another test must not fake a bridge:
     // plant one pointing at a port nothing listens on.
     {

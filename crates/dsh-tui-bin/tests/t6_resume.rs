@@ -9,10 +9,10 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
-    wait_for_bridge_port, wrapper_root, MockSpec,
+    acquire_bridge_lock, bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm,
+    temp_session_root, wait_for_bridge_port, wrapper_root, MockSpec,
 };
-use dsh_client::{post_json, HarnessClient, InitOptions};
+use dsh_client::{list_sessions, post_json, read_session_log, HarnessClient, InitOptions};
 use dsh_tui::App;
 use serde_json::json;
 
@@ -63,6 +63,10 @@ async fn t6_resume_survives_restart_and_follows_up() {
         );
         return;
     }
+
+    // Serialize against other runtime-spawning tests: every bridge publishes
+    // its port to the same configs/.bridge-port file.
+    let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
 
     // The mock repeats so both the first turn and the resumed follow-up
     // succeed; --repeat-last keeps the sequence from exhausting.
@@ -142,6 +146,151 @@ async fn t6_resume_survives_restart_and_follows_up() {
     })
     .await
     .expect("T6-0 resume scenario exceeded 180s");
+
+    let _ = mock.kill().await;
+    let _ = mock.wait().await;
+    let _ = std::fs::remove_dir_all(&session_root);
+    let _ = std::fs::remove_file(bridge_port_file());
+}
+
+/// The real TUI restore flow with MINTED session ids (the TUI spawns without
+/// a session id, so a restored session's id never equals the client's):
+/// list + read the log + `/resume`, then a follow-up prompt routed through
+/// the bridge must land in the RESTORED session's view — not in a fresh
+/// session the SDK server would create for the client's own id.
+#[tokio::test]
+async fn t6_tui_restore_follows_up_on_the_restored_session() {
+    let harness = harness_dir();
+    if !harness_built(&harness) {
+        eprintln!(
+            "SKIP: runtime bin not found at {} — build the harness first",
+            common::runtime_bin(&harness).display()
+        );
+        return;
+    }
+
+    // Serialize against other runtime-spawning tests: every bridge publishes
+    // its port to the same configs/.bridge-port file.
+    let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
+
+    let (mut mock, mock_base_url) = spawn_mock_llm(&MockSpec {
+        sequence: "success".into(),
+        success_text: Some("mock answer".into()),
+        ..MockSpec::default()
+    })
+    .await;
+    let session_root = temp_session_root();
+
+    let config = wrapper_root().join("configs/tui.cordis.yml");
+    assert!(config.is_file(), "tui.cordis.yml missing at {config:?}");
+    let spec = dsh_client::discover_runtime(Some(&harness))
+        .expect("discover runtime")
+        .with_config(config);
+    let env = mock_env(&mock_base_url, &session_root);
+    let cwd = session_root.to_string_lossy().into_owned();
+    let init = |cwd: &str| InitOptions {
+        cwd: cwd.to_string(),
+        provider: "deepseek-official".into(),
+        model: "deepseek-v4-flash".into(),
+        max_tokens: None,
+        // The TUI passes no session id; the client mints one per spawn.
+        session_id: None,
+    };
+
+    tokio::time::timeout(Duration::from_secs(240), async {
+        // First runtime: minted session id, one prompt, turn completes, close
+        // so the session persists to disk.
+        let mut first = HarnessClient::spawn(spec.clone(), &env, init(&cwd))
+            .await
+            .expect("spawn + initialize");
+        let mut app = App::new();
+        app.mark_connected();
+        let _ = first.prompt("first prompt").await.expect("prompt enqueue");
+        run_turn_to_completion(&mut first, &mut app).await;
+        let persisted_id = first.session_id().to_string();
+        first.close().await.expect("clean close");
+        drop(first);
+        // Drop the first runtime's stale port file so the second bridge's
+        // port is the only one the wait can observe.
+        let _ = std::fs::remove_file(bridge_port_file());
+
+        // Second runtime: a DIFFERENT minted id. The SDK server has no memory
+        // of the persisted session; the TUI restore flow must resume it.
+        let mut second = HarnessClient::spawn(spec.clone(), &env, init(&cwd))
+            .await
+            .expect("spawn + initialize");
+        assert_ne!(second.session_id(), persisted_id, "minted ids must differ");
+        let mut app = App::new();
+        app.mark_connected();
+        let port = wait_for_bridge_port(Duration::from_secs(30)).await;
+
+        // TUI restore: list, read the log into the store, resume.
+        let listing = list_sessions(port, Duration::from_secs(10)).expect("list sessions");
+        let restored = listing
+            .sessions
+            .iter()
+            .find(|s| s.id == persisted_id)
+            .unwrap_or_else(|| panic!("persisted session {persisted_id} not listed"));
+        assert!(!restored.live, "closed session must not be live");
+        let log = read_session_log(port, &persisted_id, Duration::from_secs(10))
+            .expect("read session log");
+        app.restore_session_log(&persisted_id, &log.events);
+        assert_eq!(app.active_session.as_deref(), Some(persisted_id.as_str()));
+        let body = json!({ "sessionId": persisted_id }).to_string();
+        let (status, response) =
+            post_json(port, "/resume", &body, Duration::from_secs(30)).expect("post /resume");
+        assert_eq!(status, 200, "resume answered {status}: {response}");
+
+        // TUI prompt routing for a resumed session: through the bridge. A
+        // session/prompt here would create a fresh session under the second
+        // runtime's minted id and the reply would never reach this view.
+        let body = json!({ "sessionId": persisted_id, "text": "follow up" }).to_string();
+        let (status, response) =
+            post_json(port, "/prompt", &body, Duration::from_secs(10)).expect("post /prompt");
+        assert_eq!(status, 200, "prompt answered {status}: {response}");
+        // The restored log already ends with a completed turn, so wait for
+        // the NEW turn: consume until the follow-up user message is folded
+        // and the following turn/end arrives.
+        let mut saw_follow_up = false;
+        loop {
+            let Some(event) = second.next_event().await else {
+                panic!("event stream closed mid-turn");
+            };
+            app.apply_client_event(event);
+            let state = app.active_state().expect("active state");
+            if state
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.text.contains("follow up"))
+            {
+                saw_follow_up = true;
+            }
+            if saw_follow_up && state.last_turn_end_reason.as_deref() == Some("completed") {
+                break;
+            }
+        }
+
+        // The follow-up turn must fold into the RESTORED session's view.
+        let state = app.active_state().expect("active state");
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.text.contains("follow up")),
+            "follow-up user message must fold into the restored session"
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.text.contains("mock answer")),
+            "reply must fold into the restored session"
+        );
+
+        second.close().await.expect("clean close");
+    })
+    .await
+    .expect("TUI restore scenario exceeded 240s");
 
     let _ = mock.kill().await;
     let _ = mock.wait().await;

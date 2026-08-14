@@ -7,8 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
-    wait_for_bridge_port, wrapper_root, MockSpec,
+    acquire_bridge_lock, bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm,
+    temp_session_root, wait_for_bridge_port, wrapper_root, MockSpec,
 };
 use dsh_client::{post_json, HarnessClient, InitOptions};
 use dsh_tui::{App, AppState};
@@ -24,6 +24,9 @@ async fn m2_policy_switch_flows_to_fold_and_status_bar() {
         );
         return;
     }
+    // Serialize against other runtime-spawning tests: every bridge publishes
+    // its port to the same configs/.bridge-port file.
+    let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
     let _ = std::fs::remove_file(bridge_port_file());
 
     // slow_success keeps a turn alive so the /policy POST lands on a live
