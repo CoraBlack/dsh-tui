@@ -16,3 +16,16 @@ tui:
   cwd: .
   # Runtime cordis.yml (same as --config).
   # config: configs/tui.cordis.yml
+  # Credential reference for the API key in $DSH_HOME/.credentials.yaml
+  # (mirrors llm-deepseek's apiKeyEnv; default DEEPSEEK_API_KEY).
+  # apiKeyEnv: DEEPSEEK_API_KEY
+  # API key stored directly here (plain text — prefer the credentials
+  # document below; credentials and the environment both win over this).
+  # apiKey: sk-...
+
+# The dsh native secret store: $DSH_HOME/.credentials.yaml (default
+# ~/.dsh/.credentials.yaml) — a strict mapping of reference to value. The
+# TUI resolves the API key from it FIRST (like llm-deepseek), then the
+# environment, then tui.apiKey above. Keep the file owner-only.
+# .credentials.yaml:
+#   DEEPSEEK_API_KEY: sk-your-key-here

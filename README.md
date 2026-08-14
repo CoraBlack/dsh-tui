@@ -71,7 +71,11 @@ TUI 键位：`Enter` 发送（空输入且有工具卡片时展开最近卡片�
 
 ### 配置文件（原生支持 dsh settings）
 
-TUI 原生读取 dsh 的 settings 文档——`$DSH_HOME/settings.yaml`（默认 `~/.dsh/settings.yaml`，`.yml`/`.json` 亦可）的顶层 `tui:` section（与 dsh 其他 settings namespace 同构）；`$DSH_TUI_CONFIG` 可指向独立文档。支持项：`provider`、`model`、`maxTokens`、`theme`（dark|light）、`cwd`、`config`。优先级：CLI 参数 > 环境变量 > 配置文件 > 内置默认。示例见 `configs/settings.example.yaml`；文档损坏时报错并忽略（继续用默认值）。
+TUI 原生读取 dsh 的 settings 文档——`$DSH_HOME/settings.yaml`（默认 `~/.dsh/settings.yaml`，`.yml`/`.json` 亦可）的顶层 `tui:` section（与 dsh 其他 settings namespace 同构）；`$DSH_TUI_CONFIG` 可指向独立文档。支持项：`provider`、`model`、`maxTokens`、`theme`（dark|light）、`cwd`、`config`、`apiKey`、`apiKeyEnv`。优先级：CLI 参数 > 环境变量 > 配置文件 > 内置默认。示例见 `configs/settings.example.yaml`；文档损坏时报错并忽略（继续用默认值）。
+
+### API 密钥（原生支持 dsh credentials）
+
+TUI 按 dsh 的方式解析密钥（与 `llm-deepseek` 一致）：**`$DSH_HOME/.credentials.yaml`（默认 `~/.dsh/.credentials.yaml`）优先**——顶层是严格的 `ref: 值` 映射，默认 ref 名 `DEEPSEEK_API_KEY`（可用 `tui.apiKeyEnv` 改）；其次进程环境变量；再次 `tui.apiKey`（明文，不推荐）。三处都没有时才进入启动密钥输入界面（`--headless` 直接报错）。示例见 `configs/settings.example.yaml`；请保持 `.credentials.yaml` 仅属主可读（chmod 600）。
 
 ### 本机沙箱注意事项
 

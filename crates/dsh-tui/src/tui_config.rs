@@ -29,28 +29,49 @@ pub struct TuiConfig {
     pub cwd: Option<PathBuf>,
     /// Runtime cordis.yml (same as `--config`).
     pub config: Option<PathBuf>,
+    /// The DeepSeek API key, when stored in the settings document. Plain
+    /// text in the file — prefer the `.credentials.yaml` document or the
+    /// environment on shared machines.
+    #[serde(rename = "apiKey")]
+    pub api_key: Option<String>,
+    /// The credential reference for the API key in the dsh credentials
+    /// document (`$DSH_HOME/.credentials.yaml`); mirrors llm-deepseek's
+    /// `apiKeyEnv`. Defaults to `DEEPSEEK_API_KEY`.
+    #[serde(rename = "apiKeyEnv")]
+    pub api_key_env: Option<String>,
 }
 
+/// The default credential reference for the API key (mirrors
+/// llm-deepseek's `DEFAULT_API_KEY_ENV`).
+pub const DEFAULT_API_KEY_ENV: &str = "DEEPSEEK_API_KEY";
+
 impl TuiConfig {
+    /// The credential reference the API key resolves from.
+    pub fn credential_ref(&self) -> &str {
+        self.api_key_env.as_deref().unwrap_or(DEFAULT_API_KEY_ENV)
+    }
+
     /// Loads the settings document: `$DSH_TUI_CONFIG` when set, otherwise
-    /// `$DSH_HOME/settings.{yaml,yml,json}` (`$DSH_HOME` defaults to
+    /// the dsh settings document under the harness home (`$DSH_HOME`, else
     /// `~/.dsh`). A missing document is an empty config; a malformed one
     /// returns the parse error.
     pub fn load() -> Result<TuiConfig, String> {
-        match std::env::var_os("DSH_TUI_CONFIG") {
-            Some(path) => {
-                let path = PathBuf::from(path);
-                if path.is_file() {
-                    Self::load_from(&path)
-                } else {
-                    Ok(TuiConfig::default())
-                }
+        let explicit = std::env::var_os("DSH_TUI_CONFIG").map(PathBuf::from);
+        Self::load_at(explicit.as_deref(), dsh_home_dir().as_deref())
+    }
+
+    /// Loads from explicit or home-anchored candidates; explicit wins when
+    /// it names an existing file.
+    fn load_at(explicit: Option<&Path>, home: Option<&Path>) -> Result<TuiConfig, String> {
+        if let Some(path) = explicit {
+            if path.is_file() {
+                return Self::load_from(path);
             }
-            None => match dsh_settings_document() {
-                Some(path) if path.is_file() => Self::load_from(&path),
-                _ => Ok(TuiConfig::default()),
-            },
         }
+        if let Some(path) = home.and_then(settings_document_at) {
+            return Self::load_from(&path);
+        }
+        Ok(TuiConfig::default())
     }
 
     /// Parses one settings document, taking the `tui:` section.
@@ -71,6 +92,47 @@ impl TuiConfig {
         serde_yaml::from_value(section.clone())
             .map_err(|e| format!("tui section in {}: {e}", path.display()))
     }
+
+    /// The API key for this run, resolved the way dsh resolves it: the
+    /// credentials document first (`$DSH_HOME/.credentials.yaml`, keyed by
+    /// the configured `apiKeyEnv` reference), then the inherited environment
+    /// under that reference name, then the settings `tui.apiKey` as the
+    /// least-preferred fallback.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        self.resolve_api_key_at(dsh_home_dir().as_deref())
+    }
+
+    fn resolve_api_key_at(&self, home: Option<&Path>) -> Option<String> {
+        // 1. dsh credentials document — the native secret store.
+        if let Some(home) = home {
+            let path = home.join(".credentials.yaml");
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if let Ok(entries) = parse_credentials(&content) {
+                    for (name, value) in entries {
+                        if name == self.credential_ref() {
+                            return Some(value);
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Inherited environment, under the configured reference name (the
+        // default `DEEPSEEK_API_KEY` is what llm-deepseek's ambient layer
+        // reads).
+        let ref_name = self.credential_ref();
+        if let Some(key) = std::env::var_os(ref_name) {
+            let key = key.to_string_lossy().trim().to_string();
+            if !key.is_empty() {
+                return Some(key);
+            }
+        }
+        // 3. settings `tui.apiKey` (plain text in the settings document).
+        self.api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+    }
 }
 
 /// The extension of a settings document, when it names a supported format.
@@ -82,18 +144,9 @@ fn extension_format(path: &Path) -> Option<&str> {
     }
 }
 
-/// The dsh settings document path: `$DSH_HOME/settings.yaml` with
-/// `$DSH_HOME` defaulting to the user home's `.dsh`. The first existing
-/// extension wins (yaml, yml, json).
-fn dsh_settings_document() -> Option<PathBuf> {
-    let home = std::env::var_os("DSH_HOME")
-        .map(PathBuf::from)
-        .or_else(user_home_dir)?;
-    let home = if std::env::var_os("DSH_HOME").is_some() {
-        home
-    } else {
-        home.join(".dsh")
-    };
+/// The dsh settings document under one harness home: the first existing of
+/// `settings.yaml`, `settings.yml`, `settings.json`.
+fn settings_document_at(home: &Path) -> Option<PathBuf> {
     for ext in ["settings.yaml", "settings.yml", "settings.json"] {
         let candidate = home.join(ext);
         if candidate.is_file() {
@@ -110,6 +163,42 @@ fn user_home_dir() -> Option<PathBuf> {
     #[cfg(not(windows))]
     let key = "HOME";
     std::env::var_os(key).map(PathBuf::from)
+}
+
+/// The harness home: `$DSH_HOME`, else the user home's `.dsh`.
+fn dsh_home_dir() -> Option<PathBuf> {
+    match std::env::var_os("DSH_HOME") {
+        Some(home) => Some(PathBuf::from(home)),
+        None => user_home_dir().map(|home| home.join(".dsh")),
+    }
+}
+
+/// Parses one dsh credentials document (`$DSH_HOME/.credentials.yaml`): a
+/// strict top-level mapping of POSIX credential references to non-empty
+/// string values. A non-mapping root is an error; empty values are skipped
+/// (an absent key and an empty key are the same "not stored" state here).
+pub fn parse_credentials(content: &str) -> Result<Vec<(String, String)>, String> {
+    let root: serde_yaml::Value =
+        serde_yaml::from_str(content).map_err(|e| format!("parse credentials: {e}"))?;
+    let serde_yaml::Value::Mapping(mapping) = &root else {
+        return Err("credentials document must be a mapping of reference to value".into());
+    };
+    let mut entries = Vec::new();
+    for (key, value) in mapping {
+        let Some(key) = key.as_str() else {
+            return Err("credential reference must be a string key".into());
+        };
+        match value {
+            serde_yaml::Value::String(value) if !value.is_empty() => {
+                entries.push((key.to_string(), value.clone()));
+            }
+            serde_yaml::Value::String(_) => {} // empty: treated as not stored
+            _ => {
+                return Err(format!("credential {key:?} must have a string value"));
+            }
+        }
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -166,14 +255,7 @@ mod tests {
             "explicit load_from reports a missing file"
         );
         // The default-document loader treats absence as an empty config.
-        unsafe {
-            std::env::remove_var("DSH_TUI_CONFIG");
-            std::env::set_var("DSH_HOME", &dir);
-        }
-        let config = TuiConfig::load().expect("missing default document is empty");
-        unsafe {
-            std::env::remove_var("DSH_HOME");
-        }
+        let config = TuiConfig::load_at(None, Some(&dir)).expect("missing is empty");
         assert!(config.provider.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -201,23 +283,105 @@ mod tests {
     }
 
     #[test]
-    fn dsh_tui_config_env_wins_over_dsh_home() {
+    fn explicit_document_wins_over_the_home_document() {
         let dir = temp_dir();
         let explicit = dir.join("explicit.yaml");
         std::fs::write(&explicit, "tui:\n  provider: from-explicit\n").unwrap();
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("settings.yaml"), "tui:\n  provider: from-home\n").unwrap();
-        unsafe {
-            std::env::set_var("DSH_TUI_CONFIG", &explicit);
-            std::env::set_var("DSH_HOME", &home);
-        }
-        let config = TuiConfig::load().expect("load with env");
-        unsafe {
-            std::env::remove_var("DSH_TUI_CONFIG");
-            std::env::remove_var("DSH_HOME");
-        }
+        // `$DSH_TUI_CONFIG` maps to the explicit candidate in load().
+        let config = TuiConfig::load_at(Some(&explicit), Some(&home)).expect("explicit wins");
         assert_eq!(config.provider.as_deref(), Some("from-explicit"));
+        let config = TuiConfig::load_at(None, Some(&home)).expect("home document");
+        assert_eq!(config.provider.as_deref(), Some("from-home"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_section_accepts_api_key_and_api_key_env() {
+        let dir = temp_dir();
+        let path = dir.join("settings.yaml");
+        std::fs::write(
+            &path,
+            "tui:\n  apiKey: sk-settings\n  apiKeyEnv: MY_DEEPSEEK_KEY\n",
+        )
+        .unwrap();
+        let config = TuiConfig::load_from(&path).expect("load yaml");
+        assert_eq!(config.api_key.as_deref(), Some("sk-settings"));
+        assert_eq!(config.api_key_env.as_deref(), Some("MY_DEEPSEEK_KEY"));
+        assert_eq!(config.credential_ref(), "MY_DEEPSEEK_KEY");
+        assert_eq!(TuiConfig::default().credential_ref(), "DEEPSEEK_API_KEY");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credentials_document_parses_strictly() {
+        let entries = parse_credentials(
+            "# one credential per line\nDEEPSEEK_API_KEY: sk-abc\nOTHER_KEY: \"quoted\"\nEMPTY: \"\"\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            entries,
+            vec![
+                ("DEEPSEEK_API_KEY".to_string(), "sk-abc".to_string()),
+                ("OTHER_KEY".to_string(), "quoted".to_string()),
+            ],
+            "empty values are skipped, comments ignored"
+        );
+        assert!(
+            parse_credentials("just a string").is_err(),
+            "non-mapping root"
+        );
+        assert!(
+            parse_credentials("KEY: [1, 2]").is_err(),
+            "non-string value"
+        );
+    }
+
+    #[test]
+    fn resolve_api_key_prefers_credentials_then_env_then_settings() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = TuiConfig {
+            api_key: Some("sk-settings".into()),
+            ..TuiConfig::default()
+        };
+        // Settings-only: the fallback applies (no other test touches
+        // DEEPSEEK_API_KEY, so the inherited env is safe to clear here).
+        unsafe { std::env::remove_var("DEEPSEEK_API_KEY") };
+        assert_eq!(
+            config.resolve_api_key_at(Some(&dir)).as_deref(),
+            Some("sk-settings")
+        );
+        // Credentials document wins over both.
+        std::fs::write(
+            dir.join(".credentials.yaml"),
+            "DEEPSEEK_API_KEY: sk-credentials\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.resolve_api_key_at(Some(&dir)).as_deref(),
+            Some("sk-credentials"),
+            "credentials > env > settings"
+        );
+        unsafe {
+            std::env::set_var("DEEPSEEK_API_KEY", "sk-env");
+        }
+        assert_eq!(
+            config.resolve_api_key_at(Some(&dir)).as_deref(),
+            Some("sk-credentials"),
+            "credentials still wins over the environment"
+        );
+        std::fs::remove_file(dir.join(".credentials.yaml")).unwrap();
+        assert_eq!(
+            config.resolve_api_key_at(Some(&dir)).as_deref(),
+            Some("sk-env"),
+            "env applies once the credentials document is gone"
+        );
+        unsafe {
+            std::env::remove_var("DEEPSEEK_API_KEY");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

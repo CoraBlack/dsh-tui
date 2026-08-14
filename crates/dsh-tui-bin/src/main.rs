@@ -47,6 +47,9 @@ struct Args {
     headless: bool,
     /// Palette mode: `DSH_THEME` wins, then the dsh settings `tui.theme`.
     theme: dsh_tui::ThemeMode,
+    /// The API key resolved at startup (credentials document > environment
+    /// > settings), or `None` when the key-entry screen must run.
+    api_key: Option<String>,
 }
 
 /// The raw CLI arguments before the settings-document merge: `None` means
@@ -142,6 +145,9 @@ fn parse_args() -> Result<Args, String> {
             }
         }
     };
+    // Credentials document > environment > settings (dsh resolution),
+    // resolved before the config's fields are moved into Args below.
+    let api_key = dsh_tui::TuiConfig::resolve_api_key(&tui_config);
     Ok(Args {
         runtime_dir: args.runtime_dir,
         config: args.config.or(tui_config.config),
@@ -163,6 +169,7 @@ fn parse_args() -> Result<Args, String> {
         prompt: args.prompt,
         headless: args.headless,
         theme,
+        api_key,
     })
 }
 
@@ -321,9 +328,9 @@ fn discover_bridge_port(
 /// One-shot mode: prompt once and print the final assistant text.
 async fn run_headless(args: Args) -> Result<(), ClientError> {
     ensure_dsh_plugin_links();
-    if api_key_from_env().is_none() {
+    if args.api_key.is_none() {
         return Err(ClientError::Handshake(
-            "DEEPSEEK_API_KEY is not set (headless mode cannot prompt for it)".into(),
+            "no API key available (headless mode cannot prompt for it)".into(),
         ));
     }
     let spec = build_client_spec(&args)?;
@@ -442,9 +449,10 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
         let _ = crossterm::execute!(std::io::stdout(), LeaveAlternateScreen);
     };
 
-    // The API key: from the environment when configured, otherwise the
-    // mandatory key-entry screen (used for this run only).
-    let extra_env: Vec<(String, String)> = match api_key_from_env() {
+    // The API key: resolved at startup (credentials document > environment
+    // > settings); without one the mandatory key-entry screen runs, and the
+    // entered key is used for this run only.
+    let extra_env: Vec<(String, String)> = match args.api_key.clone() {
         Some(key) => vec![("DEEPSEEK_API_KEY".into(), key)],
         None => match prompt_api_key(&mut terminal) {
             Ok(key) => vec![("DEEPSEEK_API_KEY".into(), key)],
@@ -994,14 +1002,6 @@ fn answer_pending_approval(app: &mut App, allow: bool) {
             }
         }
     }
-}
-
-/// The configured DeepSeek API key, if any (trimmed, non-empty).
-fn api_key_from_env() -> Option<String> {
-    std::env::var("DEEPSEEK_API_KEY")
-        .ok()
-        .map(|key| key.trim().to_string())
-        .filter(|key| !key.is_empty())
 }
 
 /// Blocks on the full-screen key-entry prompt until Enter confirms (the
