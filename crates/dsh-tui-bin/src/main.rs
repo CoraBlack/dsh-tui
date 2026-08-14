@@ -12,8 +12,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use dsh_client::{discover_runtime, ClientError, ClientEvent, HarnessClient, InitOptions};
-use dsh_tui::views::{ConversationView, InputView, StatusBar};
+use dsh_client::{
+    answer_approval, discover_runtime, ClientError, ClientEvent, HarnessClient, InitOptions,
+};
+use dsh_tui::views::{ApprovalPanel, ConversationView, InputView, StatusBar};
 use dsh_tui::{map_event, Action, App, AppState, LoopEvent};
 use dsh_wire::types::{AssistantMessageEventData, ContentBlock, TurnEndEventData};
 use ratatui::backend::CrosstermBackend;
@@ -294,6 +296,7 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     app.mark_connected();
     let mut conversation = ConversationView::new();
     let mut input = InputView::new();
+    let approval_panel = ApprovalPanel;
     let status_bar = StatusBar;
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(TICK_INTERVAL_MS));
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
@@ -306,6 +309,8 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                 match handle_terminal_event(&event, &mut app, &mut input, &mut conversation) {
                     TermResult::Quit => break Ok(()),
                     TermResult::Submit => submit_requested = true,
+                    TermResult::Approve => answer_pending_approval(&mut app, true),
+                    TermResult::Reject => answer_pending_approval(&mut app, false),
                     TermResult::Continue => {}
                 }
             }
@@ -333,10 +338,13 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
         }
         if app.dirty {
             let active = app.active_state();
+            let approvals = app.active_approvals();
+            let approval_height = if approvals.is_empty() { 0 } else { 4 };
             terminal
                 .draw(|frame| {
                     let chunks = Layout::vertical([
                         Constraint::Min(3),
+                        Constraint::Length(approval_height as u16),
                         Constraint::Length(3),
                         Constraint::Length(1),
                     ])
@@ -344,8 +352,11 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     if let Some(state) = active {
                         conversation.render(state, chunks[0], frame.buffer_mut());
                     }
-                    input.render(chunks[1], frame.buffer_mut());
-                    status_bar.render(&app, chunks[2], frame.buffer_mut());
+                    if approval_height > 0 {
+                        approval_panel.render(&approvals, chunks[1], frame.buffer_mut());
+                    }
+                    input.render(chunks[2], frame.buffer_mut());
+                    status_bar.render(&app, chunks[3], frame.buffer_mut());
                 })
                 .map_err(|e| ClientError::Launch(format!("draw: {e}")))?;
             app.mark_clean();
@@ -365,8 +376,33 @@ enum TermResult {
     Quit,
     /// The input buffer should be submitted (sent when the app is ready).
     Submit,
+    /// The user approved the first pending bridge approval.
+    Approve,
+    /// The user rejected the first pending bridge approval.
+    Reject,
     /// Nothing further to do.
     Continue,
+}
+
+/// Answers the first pending bridge approval and clears it from the app.
+fn answer_pending_approval(app: &mut App, allow: bool) {
+    if let Some(first) = app.active_approvals().into_iter().next() {
+        let interaction_id = first.interaction_id.clone();
+        match answer_approval(
+            first.port,
+            &first.interaction_id,
+            allow,
+            std::time::Duration::from_secs(5),
+        ) {
+            Ok(()) => {
+                app.take_approval(&interaction_id);
+                app.message = Some("approval answered".into());
+            }
+            Err(e) => {
+                app.message = Some(format!("approval answer failed: {e}"));
+            }
+        }
+    }
 }
 
 /// Handles one terminal event; editor keys feed the input view, scroll keys
@@ -377,6 +413,16 @@ fn handle_terminal_event(
     input: &mut InputView,
     conversation: &mut ConversationView,
 ) -> TermResult {
+    // While an approval is pending, y/n answer it before any editor key.
+    if !app.active_approvals().is_empty() {
+        if let TermEvent::Key(key) = event {
+            match key.code {
+                KeyCode::Char('y') => return TermResult::Approve,
+                KeyCode::Char('n') => return TermResult::Reject,
+                _ => {}
+            }
+        }
+    }
     match map_event(event) {
         Action::Quit => {
             app.request_quit();
