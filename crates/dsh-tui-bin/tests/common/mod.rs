@@ -152,27 +152,32 @@ pub fn wrapper_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Where the wrapper bridge publishes its loopback port (POC mechanism;
-/// T5-5 replaces it with the `tui/bridge-ready` broadcast).
+/// Waits for the bridge's `tui/bridge-ready` broadcast on the client event
+/// stream and returns the bridge's loopback port. Consumes events up to and
+/// including the broadcast; the caller's fold never sees them.
 #[allow(dead_code)]
-pub fn bridge_port_file() -> PathBuf {
-    wrapper_root().join("configs/.bridge-port")
-}
-
-/// Polls the bridge port file until the bridge announces its loopback port.
-#[allow(dead_code)]
-pub async fn wait_for_bridge_port(timeout: Duration) -> u16 {
+pub async fn wait_for_bridge_ready(
+    client: &mut dsh_client::HarnessClient,
+    timeout: Duration,
+) -> u16 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Ok(text) = std::fs::read_to_string(bridge_port_file()) {
-            if let Ok(port) = text.trim().parse::<u16>() {
-                return port;
-            }
-        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "bridge port file never appeared"
+            "tui/bridge-ready never arrived"
         );
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let event = client
+            .next_event()
+            .await
+            .expect("event stream closed before tui/bridge-ready");
+        if let dsh_client::ClientEvent::SessionEvent(n) = &event {
+            if n.event.kind == "tui/bridge-ready" {
+                let data = serde_json::from_value::<dsh_wire::types::TuiBridgeReadyEventData>(
+                    n.event.data.clone(),
+                )
+                .expect("malformed tui/bridge-ready");
+                return data.port;
+            }
+        }
     }
 }

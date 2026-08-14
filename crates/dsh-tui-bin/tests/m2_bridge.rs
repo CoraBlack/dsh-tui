@@ -9,8 +9,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
-    wait_for_bridge_port, wrapper_root, MockSpec,
+    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_ready,
+    wrapper_root, MockSpec,
 };
 use dsh_client::{answer_approval, HarnessClient, InitOptions};
 use dsh_tui::{App, AppState};
@@ -26,7 +26,6 @@ async fn m2_bridge_approval_roundtrip() {
         );
         return;
     }
-    let _ = std::fs::remove_file(bridge_port_file());
 
     // The model calls todo_write once; the tui-test-ask seam turns that into
     // a real approval request (no probe endpoint involved).
@@ -64,9 +63,8 @@ async fn m2_bridge_approval_roundtrip() {
         let mut app = App::new();
         app.mark_connected();
 
-        // The bridge publishes its loopback port to configs/.bridge-port
-        // (POC mechanism; T5-5 replaces it with a broadcast event).
-        let port = wait_for_bridge_port(Duration::from_secs(30)).await;
+        // The bridge broadcasts its loopback port as a session event.
+        let port = wait_for_bridge_ready(&mut client, Duration::from_secs(30)).await;
 
         // Fold events until the bridge approval request surfaces.
         let approval = loop {
@@ -128,5 +126,4 @@ async fn m2_bridge_approval_roundtrip() {
     let _ = mock.kill().await;
     let _ = mock.wait().await;
     let _ = std::fs::remove_dir_all(&session_root);
-    let _ = std::fs::remove_file(bridge_port_file());
 }

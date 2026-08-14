@@ -7,8 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
-    wait_for_bridge_port, wrapper_root, MockSpec,
+    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_ready,
+    wrapper_root, MockSpec,
 };
 use dsh_client::{post_json, HarnessClient, InitOptions};
 use dsh_tui::{App, AppState};
@@ -24,7 +24,6 @@ async fn m2_cancel_aborts_running_turn_and_client_continues() {
         );
         return;
     }
-    let _ = std::fs::remove_file(bridge_port_file());
 
     // slow_success streams for a while, so the turn is still in flight when
     // the cancel arrives; --repeat-last also serves the second prompt.
@@ -60,9 +59,10 @@ async fn m2_cancel_aborts_running_turn_and_client_continues() {
         let mut app = App::new();
         app.mark_connected();
 
-        // Fold until the turn is actually running before cancelling: a cancel
+        // The bridge broadcasts its loopback port as a session event; fold
+        // until the turn is actually running before cancelling — a cancel
         // with no active activity is a no-op.
-        let port = wait_for_bridge_port(Duration::from_secs(30)).await;
+        let port = wait_for_bridge_ready(&mut client, Duration::from_secs(30)).await;
         loop {
             let Some(event) = client.next_event().await else {
                 panic!("event stream closed before turn started");
@@ -140,5 +140,4 @@ async fn m2_cancel_aborts_running_turn_and_client_continues() {
     let _ = mock.kill().await;
     let _ = mock.wait().await;
     let _ = std::fs::remove_dir_all(&session_root);
-    let _ = std::fs::remove_file(bridge_port_file());
 }

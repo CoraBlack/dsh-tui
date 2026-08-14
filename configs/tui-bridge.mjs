@@ -1,17 +1,16 @@
 // tui-bridge.mjs — wrapper-owned cordis plugin: routes approval requests to
 // the TUI over a loopback HTTP channel and streams them back as durable
 // session events; cancels a live agent's active turn or switches its approval
-// policy on demand. Composed by configs/tui.cordis.yml; no vendored source is
-// modified.
+// policy on demand; broadcasts its loopback port once per created session.
+// Composed by configs/tui.cordis.yml; no vendored source is modified.
 // Endpoints: POST /answer {interactionId, decision} — resolve a pending
 // approval (allow|reject); POST /cancel {sessionId} — abort the live agent's
 // active turn ({kind:'user'} cancel cause); POST /policy {sessionId, policy}
 // — switch the agent's approval policy (ask|never) via the service API.
+// Discovery: each created session receives a `tui/bridge-ready {port}` event.
 
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
 
 export const name = 'tui-bridge'
 export const inject = ['agents', 'approval']
@@ -91,9 +90,6 @@ export async function apply(ctx) {
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
-  // POC: publish the loopback port to a file beside this plugin so the probe
-  // can find it; the productized bridge will broadcast it as a session event.
-  writeFileSync(fileURLToPath(new URL('./.bridge-port', import.meta.url)), String(port))
 
   // Terminal answerer: the approval seam's waterfall listener chain stops
   // here (no next() call) for every request in this runtime.
@@ -112,6 +108,16 @@ export async function apply(ctx) {
     return outcome
   }
   ctx.on('approval/request', answerer)
+
+  // Port discovery: each created session carries the bridge's loopback port
+  // as a durable `tui/bridge-ready` event, so the TUI can cancel or answer
+  // before any approval request exists.
+  ctx.on('session/created', (session) => {
+    session.append('tui/bridge-ready', {
+      port,
+      sessionId: String(session.id),
+    })
+  })
 
   return () => {
     server.close()

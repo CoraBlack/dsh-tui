@@ -6,4 +6,3 @@ target/
 node_modules/
 .logs/
 *.log
-configs/.bridge-port
