@@ -479,6 +479,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     constraints.push(Constraint::Length(1));
                     let chunks = Layout::vertical(constraints).split(frame.area());
                     let mut next = 0;
+                    let subagents: Vec<dsh_client::SubagentRun> = active
+                        .map(|state| app.store.children_of(&state.session_id).to_vec())
+                        .unwrap_or_default();
                     conversation.render(
                         active,
                         &dsh_tui::ThemeCtx {
@@ -487,6 +490,8 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                         },
                         chunks[next],
                         frame.buffer_mut(),
+                        &subagents,
+                        &app.store,
                     );
                     next += 1;
                     if approval_height > 0 {
@@ -856,8 +861,8 @@ fn handle_terminal_event(
                             && question_panel.pending.is_none()
                             && app.active_approvals().is_empty()
                         {
-                            if let Some(call_id) = conversation.card_at(mouse.row) {
-                                conversation.toggle_tool(&call_id);
+                            if let Some(fold) = conversation.fold_at(mouse.row) {
+                                conversation.toggle_fold(&fold);
                                 app.dirty = true;
                             }
                         }

@@ -18,6 +18,17 @@ pub struct SessionStore {
     sessions: HashMap<String, SessionState>,
     /// Session ids in first-seen order (the session list view order).
     order: Vec<String>,
+    /// Subagent runs keyed by their parent session, in start order.
+    children: HashMap<String, Vec<SubagentRun>>,
+}
+
+/// One in-process subagent run of a parent session: the delegating parent
+/// and the child session id with its latest known status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentRun {
+    pub child_session_id: String,
+    /// `running` until the finished notification, then its mapped status.
+    pub status: String,
 }
 
 impl SessionStore {
@@ -70,7 +81,7 @@ impl SessionStore {
 
     /// Applies one typed client event: session events fold into the owning
     /// session, status notifications update its lifecycle state, subagent
-    /// notifications materialize both sessions.
+    /// notifications materialize both sessions and track the child run.
     pub fn apply(&mut self, event: &ClientEvent) {
         match event {
             ClientEvent::SessionEvent(n) => self.ensure(&n.session_id).apply(&n.event),
@@ -80,13 +91,42 @@ impl SessionStore {
             ClientEvent::SubagentStarted(n) => {
                 self.ensure(&n.parent_session_id);
                 self.ensure(&n.child_session_id);
+                let children = self
+                    .children
+                    .entry(n.parent_session_id.clone())
+                    .or_default();
+                if !children
+                    .iter()
+                    .any(|run| run.child_session_id == n.child_session_id)
+                {
+                    children.push(SubagentRun {
+                        child_session_id: n.child_session_id.clone(),
+                        status: "running".into(),
+                    });
+                }
             }
             ClientEvent::SubagentFinished(n) => {
                 self.ensure(&n.parent_session_id);
                 self.ensure(&n.child_session_id);
+                if let Some(children) = self.children.get_mut(&n.parent_session_id) {
+                    if let Some(run) = children
+                        .iter_mut()
+                        .find(|run| run.child_session_id == n.child_session_id)
+                    {
+                        run.status = n.status.clone();
+                    }
+                }
             }
             ClientEvent::Unknown { .. } | ClientEvent::Protocol { .. } => {}
         }
+    }
+
+    /// The parent session's subagent runs, in start order.
+    pub fn children_of(&self, parent_session_id: &str) -> &[SubagentRun] {
+        self.children
+            .get(parent_session_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// The current status of one session, defaulting to idle for unknown ids.
@@ -185,6 +225,34 @@ mod tests {
         assert_eq!(store.len(), 2);
         assert!(store.get("parent").is_some());
         assert!(store.get("child").is_some());
+    }
+
+    #[test]
+    fn subagent_runs_track_status_on_the_parent() {
+        let mut store = SessionStore::new();
+        store.apply(&ClientEvent::SubagentStarted(
+            dsh_wire::types::SubagentStartedNotification {
+                parent_session_id: "parent".into(),
+                child_session_id: "child".into(),
+            },
+        ));
+        assert_eq!(store.children_of("parent").len(), 1);
+        assert_eq!(store.children_of("parent")[0].child_session_id, "child");
+        assert_eq!(store.children_of("parent")[0].status, "running");
+
+        store.apply(&ClientEvent::SubagentFinished(
+            dsh_wire::types::SubagentFinishedNotification {
+                provider: "spawn".into(),
+                agent_id: "child".into(),
+                parent_session_id: "parent".into(),
+                child_session_id: "child".into(),
+                status: "ok".into(),
+                stop_reason: "completed".into(),
+                last_assistant_message: None,
+            },
+        ));
+        assert_eq!(store.children_of("parent")[0].status, "ok");
+        assert!(store.children_of("ghost").is_empty());
     }
 
     #[test]

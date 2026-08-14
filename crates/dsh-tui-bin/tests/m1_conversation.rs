@@ -21,9 +21,17 @@ fn render_buffer(state: &dsh_client::SessionState, width: u16, height: u16) -> S
         mode: dsh_tui::ThemeMode::Dark,
         no_color: false,
     };
+    let store = dsh_client::SessionStore::new();
     terminal
         .draw(|frame| {
-            view.render(Some(state), &theme, frame.area(), frame.buffer_mut());
+            view.render(
+                Some(state),
+                &theme,
+                frame.area(),
+                frame.buffer_mut(),
+                &[],
+                &store,
+            );
         })
         .unwrap();
     let buf = terminal.backend().buffer().clone();

@@ -26,9 +26,22 @@ const TOOL_TAG: &str = "🔧";
 /// One timeline block in render order: a message or a tool card.
 struct TimelineBlock {
     seq: u64,
-    /// Set for tool cards; used for click-to-expand hit testing.
-    call_id: Option<String>,
+    /// Set for collapsible blocks; the clickable summary line within `lines`.
+    fold: Option<FoldTarget>,
+    /// Index into `lines` of the foldable summary line (0 = first line).
+    fold_line: usize,
     lines: Vec<Line<'static>>,
+}
+
+/// What a click on a collapsible summary line toggles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FoldTarget {
+    /// A tool call card (call id).
+    Tool(String),
+    /// An assistant message's reasoning block (message id).
+    Reasoning(String),
+    /// A subagent run's folded transcript (child session id).
+    Subagent(String),
 }
 
 /// The conversation pane: renders `SessionState` into an area.
@@ -40,25 +53,29 @@ pub struct ConversationView {
     expanded_tools: HashSet<String>,
     /// Message ids whose reasoning is expanded (Tab toggles).
     expanded_reasoning: HashSet<String>,
-    /// Screen rows (relative to the pane) of tool-card summary lines, for
-    /// click-to-expand. Rebuilt on every render.
-    card_rows: HashMap<u16, String>,
+    /// Child session ids whose subagent transcript is expanded.
+    expanded_subagents: HashSet<String>,
+    /// Screen rows (relative to the pane) of collapsible summary lines, for
+    /// click-to-toggle. Rebuilt on every render.
+    fold_rows: HashMap<u16, FoldTarget>,
 }
 
 impl ConversationView {
     /// Builds the (unwrapped) timeline blocks for one session's fold state,
-    /// honoring the expanded-tool-card set. Messages and completed tool
-    /// cards are interleaved by event seq, so a card appears right after
-    /// the assistant message that requested the call.
+    /// honoring the expanded sets. Messages, completed tool cards, and the
+    /// parent's subagent transcripts are interleaved by event seq.
     fn timeline_blocks(
         &self,
         state: &SessionState,
         theme: &crate::theme::ThemeCtx,
+        subagents: &[dsh_client::SubagentRun],
+        child_states: &dsh_client::SessionStore,
     ) -> Vec<TimelineBlock> {
         if state.messages.is_empty() && state.streaming.is_none() && state.tool_calls.is_empty() {
             return vec![TimelineBlock {
                 seq: 0,
-                call_id: None,
+                fold: None,
+                fold_line: 0,
                 lines: vec![Line::from(Span::styled(
                     "no conversation yet — type a prompt and press Enter",
                     Style::default().fg(theme.color(crate::theme::Role::Dim)),
@@ -68,10 +85,18 @@ impl ConversationView {
         let mut timeline: Vec<TimelineBlock> = state
             .messages
             .iter()
-            .map(|message| TimelineBlock {
-                seq: message.seq,
-                call_id: None,
-                lines: self.message_lines(message, theme),
+            .map(|message| {
+                let (lines, fold_line) = self.message_lines(message, theme);
+                TimelineBlock {
+                    seq: message.seq,
+                    fold: if fold_line.is_some() {
+                        Some(FoldTarget::Reasoning(message.id.clone()))
+                    } else {
+                        None
+                    },
+                    fold_line: fold_line.unwrap_or(0),
+                    lines,
+                }
             })
             .collect();
         timeline.extend(
@@ -81,7 +106,8 @@ impl ConversationView {
                 .filter(|call| call.result_text.is_some())
                 .map(|call| TimelineBlock {
                     seq: call.seq,
-                    call_id: Some(call.call_id.clone()),
+                    fold: Some(FoldTarget::Tool(call.call_id.clone())),
+                    fold_line: 0,
                     lines: tool_card_lines(
                         call,
                         self.expanded_tools.contains(&call.call_id),
@@ -89,11 +115,36 @@ impl ConversationView {
                     ),
                 }),
         );
+        for run in subagents {
+            let expanded = self.expanded_subagents.contains(&run.child_session_id);
+            let lines = subagent_card_lines(
+                run,
+                child_states.get(&run.child_session_id),
+                expanded,
+                theme,
+            );
+            // Subagent transcripts have no parent event seq; anchor them just
+            // after the last tool card by using a seq past every tool call.
+            let seq = state
+                .tool_calls
+                .values()
+                .map(|call| call.seq)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            timeline.push(TimelineBlock {
+                seq,
+                fold: Some(FoldTarget::Subagent(run.child_session_id.clone())),
+                fold_line: 0,
+                lines,
+            });
+        }
         timeline.sort_by_key(|block| block.seq);
         if let Some(stream) = &state.streaming {
             timeline.push(TimelineBlock {
                 seq: u64::MAX,
-                call_id: None,
+                fold: None,
+                fold_line: 0,
                 lines: streaming_lines(stream, theme),
             });
         }
@@ -126,9 +177,26 @@ impl ConversationView {
         }
     }
 
-    /// The tool card whose summary line is at `row` (pane-relative), if any.
-    pub fn card_at(&self, row: u16) -> Option<String> {
-        self.card_rows.get(&row).cloned()
+    /// Toggles one collapsible target (tool card, reasoning, subagent).
+    pub fn toggle_fold(&mut self, target: &FoldTarget) {
+        match target {
+            FoldTarget::Tool(call_id) => self.toggle_tool(call_id),
+            FoldTarget::Reasoning(message_id) => {
+                if !self.expanded_reasoning.remove(message_id) {
+                    self.expanded_reasoning.insert(message_id.clone());
+                }
+            }
+            FoldTarget::Subagent(child_id) => {
+                if !self.expanded_subagents.remove(child_id) {
+                    self.expanded_subagents.insert(child_id.clone());
+                }
+            }
+        }
+    }
+
+    /// The foldable target whose summary line is at `row` (pane-relative).
+    pub fn fold_at(&self, row: u16) -> Option<FoldTarget> {
+        self.fold_rows.get(&row).cloned()
     }
 
     /// Toggles the latest assistant message's reasoning between a one-line
@@ -155,6 +223,8 @@ impl ConversationView {
         theme: &crate::theme::ThemeCtx,
         area: Rect,
         buf: &mut Buffer,
+        subagents: &[dsh_client::SubagentRun],
+        child_states: &dsh_client::SessionStore,
     ) -> usize {
         let Some(state) = state else {
             let placeholder = Line::from(Span::styled(
@@ -164,7 +234,7 @@ impl ConversationView {
             Paragraph::new(placeholder).render(area, buf);
             return 1;
         };
-        let blocks = self.timeline_blocks(state, theme);
+        let blocks = self.timeline_blocks(state, theme, subagents, child_states);
         let lines: Vec<Line<'static>> = blocks
             .iter()
             .flat_map(|block| block.lines.iter().cloned())
@@ -175,20 +245,22 @@ impl ConversationView {
         // scrolls from the top, so the offset is inverted and clamped.
         let scroll =
             (total.saturating_sub(area.height as usize)).saturating_sub(self.scroll_offset);
-        // Record the pane-relative screen row of every tool-card summary
-        // line (the block's first line) for click-to-expand.
-        self.card_rows.clear();
+        // Record the pane-relative screen row of every collapsible summary
+        // line (its block's fold_line) for click-to-toggle.
+        self.fold_rows.clear();
         {
             let mut content_row = 0usize;
             for block in &blocks {
-                if let Some(call_id) = &block.call_id {
-                    let summary = &block.lines[0];
+                if let Some(fold) = &block.fold {
+                    let summary = &block.lines[block.fold_line];
                     let summary_rows =
                         wrapped_line_count(std::slice::from_ref(summary), area.width);
                     for offset in 0..summary_rows {
-                        let screen_row = content_row as i64 + offset as i64 - scroll as i64;
+                        let screen_row =
+                            content_row as i64 + block.fold_line as i64 + offset as i64
+                                - scroll as i64;
                         if (0..area.height as i64).contains(&screen_row) {
-                            self.card_rows.insert(screen_row as u16, call_id.clone());
+                            self.fold_rows.insert(screen_row as u16, fold.clone());
                         }
                     }
                 }
@@ -215,13 +287,16 @@ impl ConversationView {
 
     /// Lines for one committed message: a role-tagged first line, dim
     /// reasoning (collapsed to one line unless Tab-expanded), then the text.
+    /// Returns the lines plus the index of the reasoning summary line (the
+    /// clickable fold target), when a collapsed reasoning block exists.
     fn message_lines(
         &self,
         message: &MessageView,
         theme: &crate::theme::ThemeCtx,
-    ) -> Vec<Line<'static>> {
+    ) -> (Vec<Line<'static>>, Option<usize>) {
         use crate::theme::Role;
         let mut lines = Vec::new();
+        let mut fold_line = None;
         let (tag, role) = match message.role.as_str() {
             "user" => (USER_TAG, Role::User),
             "assistant" => (ASSISTANT_TAG, Role::Assistant),
@@ -253,8 +328,9 @@ impl ConversationView {
                         .collect::<String>()
                         .as_str(),
                 );
+                fold_line = Some(lines.len());
                 lines.push(Line::from(Span::styled(
-                    format!("   ⟳ {summary}  (Tab to expand)"),
+                    format!("   ⟳ {summary}  (click/Tab to expand)"),
                     Style::default().fg(theme.color(Role::Dim)),
                 )));
             }
@@ -262,7 +338,7 @@ impl ConversationView {
         for text_line in message.text.lines() {
             lines.push(Line::from(Span::raw(crate::sanitize::sanitize(text_line))));
         }
-        lines
+        (lines, fold_line)
     }
 }
 
@@ -349,6 +425,59 @@ fn tool_card_lines(
         }
         lines.push(Line::from(Span::styled(
             "   Enter to collapse",
+            Style::default().fg(theme.color(Role::Dim)),
+        )));
+    }
+    lines
+}
+
+/// Subagent card lines: a one-line summary (child id + status + last
+/// assistant text) that expands to show the child session's messages.
+fn subagent_card_lines(
+    run: &dsh_client::SubagentRun,
+    child: Option<&SessionState>,
+    expanded: bool,
+    theme: &crate::theme::ThemeCtx,
+) -> Vec<Line<'static>> {
+    use crate::theme::Role;
+    let short: String = run.child_session_id.chars().take(16).collect();
+    let summary = child
+        .and_then(|state| state.messages.iter().rev().find(|m| m.role == "assistant"))
+        .map(|m| crate::sanitize::sanitize(&m.text))
+        .unwrap_or_default();
+    let summary_snippet: String = summary.chars().take(60).collect();
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(
+            "🧩 subagent {} {} {} · {}",
+            if expanded { "▼" } else { "▶" },
+            short,
+            run.status,
+            summary_snippet
+        ),
+        Style::default()
+            .fg(theme.color(Role::Tool))
+            .add_modifier(Modifier::BOLD),
+    )));
+    if expanded {
+        if let Some(child) = child {
+            for message in &child.messages {
+                let tag = match message.role.as_str() {
+                    "user" => USER_TAG,
+                    "assistant" => ASSISTANT_TAG,
+                    _ => TOOL_TAG,
+                };
+                let text = crate::sanitize::sanitize(&message.text);
+                for text_line in text.lines() {
+                    lines.push(Line::from(Span::styled(
+                        format!("   {tag} {text_line}"),
+                        Style::default().fg(theme.color(Role::Dim)),
+                    )));
+                }
+            }
+        }
+        lines.push(Line::from(Span::styled(
+            "   click to collapse",
             Style::default().fg(theme.color(Role::Dim)),
         )));
     }
@@ -455,13 +584,23 @@ mod tests {
     }
 
     fn render(state: Option<&SessionState>, width: u16, height: u16) -> Vec<String> {
+        let store = dsh_client::SessionStore::new();
+        render_with_store(state, width, height, &store)
+    }
+
+    fn render_with_store(
+        state: Option<&SessionState>,
+        width: u16,
+        height: u16,
+        store: &dsh_client::SessionStore,
+    ) -> Vec<String> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
         let theme = theme();
         terminal
             .draw(|frame| {
-                view.render(state, &theme, frame.area(), frame.buffer_mut());
+                view.render(state, &theme, frame.area(), frame.buffer_mut(), &[], store);
             })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
@@ -473,10 +612,11 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
         let theme = theme();
+        let store = dsh_client::SessionStore::new();
         let mut total = 0;
         terminal
             .draw(|frame| {
-                total = view.render(state, &theme, frame.area(), frame.buffer_mut());
+                total = view.render(state, &theme, frame.area(), frame.buffer_mut(), &[], &store);
             })
             .unwrap();
         total
@@ -607,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn card_at_hits_the_summary_row_and_respects_scroll() {
+    fn fold_at_hits_summary_rows_and_respects_scroll() {
         // user(0) -> assistant(2) -> tool c1(3..4) -> user2(5); two cards to
         // force scrolling: c1 near the bottom, c2 further down.
         let mut state = SessionState::new("s1".into());
@@ -651,13 +791,21 @@ mod tests {
             );
         }
 
+        let store = dsh_client::SessionStore::new();
         let backend = TestBackend::new(80, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
         let theme = theme();
         terminal
             .draw(|frame| {
-                view.render(Some(&state), &theme, frame.area(), frame.buffer_mut());
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &[],
+                    &store,
+                );
             })
             .unwrap();
         // Only c2's summary is visible (c1 scrolled above); its row must
@@ -667,15 +815,22 @@ mod tests {
             .lines()
             .position(|line| line.contains("out-c2"))
             .expect("c2 summary visible") as u16;
-        assert_eq!(view.card_at(c2_row).as_deref(), Some("c2"));
-        assert_eq!(view.card_at(0), None, "top rows are not cards");
+        assert_eq!(view.fold_at(c2_row), Some(FoldTarget::Tool("c2".into())));
+        assert_eq!(view.fold_at(0), None, "top rows are not cards");
 
         // Expanding c2 shifts its summary row down by one (the args line);
         // hit-testing tracks the new position.
-        view.toggle_tool("c2");
+        view.toggle_fold(&FoldTarget::Tool("c2".into()));
         terminal
             .draw(|frame| {
-                view.render(Some(&state), &theme, frame.area(), frame.buffer_mut());
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &[],
+                    &store,
+                );
             })
             .unwrap();
         let rendered = buffer_lines(&terminal.backend().buffer().clone()).join("\n");
@@ -683,7 +838,7 @@ mod tests {
             .lines()
             .position(|line| line.contains("out-c2"))
             .expect("c2 summary still visible") as u16;
-        assert_eq!(view.card_at(c2_row).as_deref(), Some("c2"));
+        assert_eq!(view.fold_at(c2_row), Some(FoldTarget::Tool("c2".into())));
     }
 
     #[test]
@@ -704,9 +859,17 @@ mod tests {
         let mut view = ConversationView::new();
         view.toggle_tool("c1");
         let theme = theme();
+        let store = dsh_client::SessionStore::new();
         terminal
             .draw(|frame| {
-                view.render(Some(&state), &theme, frame.area(), frame.buffer_mut());
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &[],
+                    &store,
+                );
             })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
@@ -746,7 +909,7 @@ mod tests {
         );
         let collapsed = render(Some(&state), 80, 24).join("\n");
         assert!(collapsed.contains("first reasoning line"), "{collapsed:?}");
-        assert!(collapsed.contains("Tab to expand"), "{collapsed:?}");
+        assert!(collapsed.contains("click/Tab to expand"), "{collapsed:?}");
         assert!(
             !collapsed.contains("second line"),
             "collapsed hides the rest"
@@ -757,15 +920,84 @@ mod tests {
         let mut view = ConversationView::new();
         view.toggle_reasoning(&state);
         let theme = theme();
+        let store = dsh_client::SessionStore::new();
         terminal
             .draw(|frame| {
-                view.render(Some(&state), &theme, frame.area(), frame.buffer_mut());
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &[],
+                    &store,
+                );
             })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
         let expanded = buffer_lines(&buf).join("\n");
         assert!(expanded.contains("second line"), "{expanded:?}");
-        assert!(!expanded.contains("Tab to expand"), "{expanded:?}");
+        assert!(!expanded.contains("click/Tab to expand"), "{expanded:?}");
+    }
+
+    #[test]
+    fn reasoning_summary_is_clickable() {
+        let mut state = SessionState::new("s1".into());
+        apply(&mut state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            &mut state,
+            "assistant/message",
+            1,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "a1", "role": "assistant",
+                "content": [
+                    {"type": "reasoning", "text": "deep thinking"},
+                    {"type": "text", "text": "final answer"}
+                ],
+                "source": {"kind": "model", "provider": "p", "model": "m"}
+            }}),
+        );
+        let store = dsh_client::SessionStore::new();
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut view = ConversationView::new();
+        let theme = theme();
+        terminal
+            .draw(|frame| {
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &[],
+                    &store,
+                );
+            })
+            .unwrap();
+        let rendered = buffer_lines(&terminal.backend().buffer().clone()).join("\n");
+        let row = rendered
+            .lines()
+            .position(|line| line.contains("deep thinking"))
+            .expect("reasoning summary visible") as u16;
+        assert_eq!(view.fold_at(row), Some(FoldTarget::Reasoning("a1".into())));
+        // Toggling through the fold target expands the reasoning.
+        view.toggle_fold(&FoldTarget::Reasoning("a1".into()));
+        terminal
+            .draw(|frame| {
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &[],
+                    &store,
+                );
+            })
+            .unwrap();
+        let rendered = buffer_lines(&terminal.backend().buffer().clone()).join("\n");
+        assert!(
+            rendered.contains("deep thinking"),
+            "reasoning stays visible when expanded"
+        );
     }
 
     #[test]
@@ -792,6 +1024,100 @@ mod tests {
             !lines.contains('\r'),
             "carriage return must not reach the buffer"
         );
+    }
+
+    #[test]
+    fn subagent_card_collapses_and_expands_the_child_transcript() {
+        // Parent session with one message; a child session with a user +
+        // assistant turn registered as a subagent run.
+        let mut state = SessionState::new("parent".into());
+        apply(
+            &mut state,
+            "user/message",
+            0,
+            json!({
+                "id": "u1", "role": "user",
+                "content": [{"type": "text", "text": "delegate"}],
+                "source": {"kind": "user"}
+            }),
+        );
+        let mut store = dsh_client::SessionStore::new();
+        store.apply(&dsh_client::ClientEvent::SubagentStarted(
+            dsh_wire::types::SubagentStartedNotification {
+                parent_session_id: "parent".into(),
+                child_session_id: "child".into(),
+            },
+        ));
+        // Fold child messages into the child session state directly.
+        let child_events = [
+            serde_json::from_value(json!({
+                "type": "user/message", "seq": 0, "time": 1,
+                "data": {"id": "cu1", "role": "user",
+                    "content": [{"type": "text", "text": "child prompt"}],
+                    "source": {"kind": "user"}}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "type": "assistant/message", "seq": 1, "time": 2,
+                "data": {"turn": 1, "step": 1, "message": {
+                    "id": "ca1", "role": "assistant",
+                    "content": [{"type": "text", "text": "child answer"}],
+                    "source": {"kind": "model", "provider": "p", "model": "m"}
+                }}
+            }))
+            .unwrap(),
+        ];
+        store.restore("child", &child_events);
+        let runs = store.children_of("parent").to_vec();
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut view = ConversationView::new();
+        let theme = theme();
+        terminal
+            .draw(|frame| {
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &runs,
+                    &store,
+                );
+            })
+            .unwrap();
+        let collapsed = buffer_lines(&terminal.backend().buffer().clone()).join("\n");
+        assert!(collapsed.contains("subagent"), "{collapsed:?}");
+        assert!(collapsed.contains("child"), "{collapsed:?}");
+        assert!(
+            !collapsed.contains("child prompt"),
+            "collapsed hides the child transcript"
+        );
+        let row = collapsed
+            .lines()
+            .position(|line| line.contains("subagent"))
+            .expect("subagent summary visible") as u16;
+        assert_eq!(
+            view.fold_at(row),
+            Some(FoldTarget::Subagent("child".into()))
+        );
+
+        view.toggle_fold(&FoldTarget::Subagent("child".into()));
+        terminal
+            .draw(|frame| {
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &runs,
+                    &store,
+                );
+            })
+            .unwrap();
+        let expanded = buffer_lines(&terminal.backend().buffer().clone()).join("\n");
+        assert!(expanded.contains("child answer"), "{expanded:?}");
+        assert!(expanded.contains("child prompt"), "{expanded:?}");
     }
 
     #[test]
