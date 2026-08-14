@@ -16,7 +16,10 @@ pub mod process;
 pub mod session;
 pub mod session_store;
 
-pub use bridge::{answer_approval, post_json, BridgeError};
+pub use bridge::{
+    answer_approval, get_json, list_sessions, post_json, read_session_log, BridgeError,
+    SessionListResponse, SessionLogResponse, SessionSummary,
+};
 pub use client::{ClientEvent, HarnessClient, InitOptions};
 pub use error::ClientError;
 pub use launcher::{discover_runtime, RuntimeSpec};

@@ -9,8 +9,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_port,
-    wrapper_root, MockSpec,
+    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
+    wait_for_bridge_port, wrapper_root, MockSpec,
 };
 use dsh_client::{answer_approval, HarnessClient, InitOptions};
 use dsh_tui::{App, AppState};
@@ -26,6 +26,7 @@ async fn m2_bridge_approval_roundtrip() {
         );
         return;
     }
+    let _ = std::fs::remove_file(bridge_port_file());
 
     // The model calls todo_write once; the tui-test-ask seam turns that into
     // a real approval request (no probe endpoint involved).

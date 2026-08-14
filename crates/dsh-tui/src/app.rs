@@ -58,6 +58,9 @@ pub struct App {
     /// `configs/.bridge-port` (no session exists yet to carry an event);
     /// approval events refresh it when present.
     bridge_port: Option<u16>,
+    /// The session-list overlay is showing; the loop routes j/k/Enter/n to
+    /// the list view instead of the editor.
+    pub session_list_open: bool,
 }
 
 impl App {
@@ -70,6 +73,7 @@ impl App {
             dirty: true,
             cancel_requested: false,
             bridge_port: None,
+            session_list_open: false,
         }
     }
 
@@ -171,6 +175,34 @@ impl App {
     /// `configs/.bridge-port` before any session exists).
     pub fn set_bridge_port(&mut self, port: u16) {
         self.bridge_port = Some(port);
+        self.dirty = true;
+    }
+
+    /// Toggles the session-list overlay; returns the new state.
+    pub fn toggle_session_list(&mut self) -> bool {
+        self.session_list_open = !self.session_list_open;
+        self.dirty = true;
+        self.session_list_open
+    }
+
+    /// Closes the session-list overlay (Enter restore, n new, or Esc).
+    pub fn close_session_list(&mut self) {
+        if self.session_list_open {
+            self.session_list_open = false;
+            self.dirty = true;
+        }
+    }
+
+    /// Restores a fetched session log: folds every event into the store and
+    /// makes the session active, replaying history without a live runtime.
+    pub fn restore_session_log(
+        &mut self,
+        session_id: &str,
+        events: &[dsh_wire::types::SessionEvent],
+    ) {
+        self.store.restore(session_id, events);
+        self.active_session = Some(session_id.to_string());
+        self.refresh_state();
         self.dirty = true;
     }
 

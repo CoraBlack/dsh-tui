@@ -7,8 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_port,
-    wrapper_root, MockSpec,
+    bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root,
+    wait_for_bridge_port, wrapper_root, MockSpec,
 };
 use dsh_client::{post_json, HarnessClient, InitOptions};
 use dsh_tui::{App, AppState};
@@ -24,6 +24,7 @@ async fn m2_cancel_aborts_running_turn_and_client_continues() {
         );
         return;
     }
+    let _ = std::fs::remove_file(bridge_port_file());
 
     // slow_success streams for a while, so the turn is still in flight when
     // the cancel arrives; --repeat-last also serves the second prompt.

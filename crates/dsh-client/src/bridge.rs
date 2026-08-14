@@ -1,17 +1,20 @@
 //! Minimal loopback HTTP/1.1 client for the wrapper `tui-bridge` channel.
 //!
 //! The bridge plugin (configs/tui-bridge.mjs) answers approval requests over
-//! a loopback HTTP server; this module posts the human's decision with no
-//! external dependencies (std TcpStream only).
+//! a loopback HTTP server; this module posts the human's decision, lists and
+//! reads sessions, and resumes them — std TcpStream only, no external deps.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::json;
 use thiserror::Error;
 
-/// Errors from the bridge answer channel.
+use dsh_wire::types::SessionEvent;
+
+/// Errors from the bridge channel.
 #[derive(Debug, Error)]
 pub enum BridgeError {
     #[error("bridge i/o error: {0}")]
@@ -41,7 +44,23 @@ pub fn post_json(
         body.len()
     );
     stream.write_all(request.as_bytes())?;
+    read_http_response(stream)
+}
 
+/// One JSON GET to `path` on the loopback bridge, returning the status code
+/// and response body.
+pub fn get_json(port: u16, path: &str, timeout: Duration) -> Result<(u16, String), BridgeError> {
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = TcpStream::connect(&addr)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes())?;
+    read_http_response(stream)
+}
+
+fn read_http_response(stream: TcpStream) -> Result<(u16, String), BridgeError> {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
@@ -92,6 +111,70 @@ pub fn answer_approval(
             body: response_body,
         })
     }
+}
+
+/// One session in the bridge's `GET /sessions` listing.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: u64,
+    pub live: bool,
+    pub persisted: bool,
+    /// Folded title; `null` when the log has no title event.
+    pub title: Option<String>,
+}
+
+/// `GET /sessions` response envelope.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionListResponse {
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// `GET /session/{id}` response envelope: the complete raw event log.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionLogResponse {
+    #[allow(dead_code)]
+    pub session: serde_json::Value,
+    pub events: Vec<SessionEvent>,
+}
+
+/// Lists sessions (newest-first) with folded titles through the bridge.
+pub fn list_sessions(port: u16, timeout: Duration) -> Result<SessionListResponse, BridgeError> {
+    let (status, body) = get_json(port, "/sessions", timeout)?;
+    if !(200..300).contains(&status) {
+        return Err(BridgeError::Http { status, body });
+    }
+    serde_json::from_str(&body).map_err(|e| BridgeError::Malformed(e.to_string()))
+}
+
+/// Reads one session's complete raw event log through the bridge.
+pub fn read_session_log(
+    port: u16,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<SessionLogResponse, BridgeError> {
+    let path = format!("/session/{}", urlencode(session_id));
+    let (status, body) = get_json(port, &path, timeout)?;
+    if !(200..300).contains(&status) {
+        return Err(BridgeError::Http { status, body });
+    }
+    serde_json::from_str(&body).map_err(|e| BridgeError::Malformed(e.to_string()))
+}
+
+/// Percent-encodes a session id path segment (ids are `tui-<ms>-<n>`, safe,
+/// but the encoder keeps the client total against future id shapes).
+fn urlencode(input: &str) -> String {
+    let mut out = String::new();
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -193,5 +276,50 @@ mod tests {
         drop(listener);
         let err = post_json(port, "/", "{}", Duration::from_secs(2)).unwrap_err();
         assert!(matches!(err, BridgeError::Io(_)), "{err:?}");
+    }
+
+    #[test]
+    fn get_json_issues_a_get_and_reads_the_body() {
+        let body = br#"{"sessions":[{"id":"s1","createdAt":1,"live":false,"persisted":true,"title":"hi"}]}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let mut raw = response.into_bytes();
+        raw.extend_from_slice(body);
+        let (port, rx) = scripted_server(Box::leak(raw.into_boxed_slice()));
+        let (status, body) = get_json(port, "/sessions", Duration::from_secs(5)).unwrap();
+        assert_eq!(status, 200);
+        let parsed: SessionListResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.sessions.len(), 1);
+        assert_eq!(parsed.sessions[0].id, "s1");
+        assert_eq!(parsed.sessions[0].title.as_deref(), Some("hi"));
+        let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            request.starts_with("GET /sessions HTTP/1.1\r\n"),
+            "{request:?}"
+        );
+    }
+
+    #[test]
+    fn list_sessions_surfaces_non_2xx() {
+        let (port, _rx) = scripted_server(b"HTTP/1.1 500 Boom\r\nContent-Length: 4\r\n\r\noops");
+        let err = list_sessions(port, Duration::from_secs(5)).unwrap_err();
+        match err {
+            BridgeError::Http { status, body } => {
+                assert_eq!(status, 500);
+                assert_eq!(body, "oops");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_session_log_parses_raw_events() {
+        let body = br#"{"session":{"id":"s1","version":0,"createdAt":1},"events":[{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}]}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let mut raw = response.into_bytes();
+        raw.extend_from_slice(body);
+        let (port, _rx) = scripted_server(Box::leak(raw.into_boxed_slice()));
+        let log = read_session_log(port, "s1", Duration::from_secs(5)).unwrap();
+        assert_eq!(log.events.len(), 1);
+        assert_eq!(log.events[0].kind, "turn/start");
     }
 }

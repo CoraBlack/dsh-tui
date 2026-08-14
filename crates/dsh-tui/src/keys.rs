@@ -27,6 +27,8 @@ pub enum Action {
     ScrollBottom,
     /// Interrupt: the loop cancels a running turn first, quits second.
     Quit,
+    /// Toggle the session list overlay (Ctrl+R).
+    ToggleSessionList,
     /// The key is not bound.
     None,
 }
@@ -49,6 +51,7 @@ pub fn map_key(key: KeyEvent) -> Action {
         KeyCode::Char('u') if ctrl => Action::ScrollUp,
         KeyCode::Char('d') if ctrl => Action::ScrollDown,
         KeyCode::Char('c') if ctrl => Action::Quit,
+        KeyCode::Char('r') if ctrl => Action::ToggleSessionList,
         _ => Action::None,
     }
 }
@@ -106,6 +109,10 @@ mod tests {
         assert_eq!(
             map_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Action::Quit
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Action::ToggleSessionList
         );
         assert_eq!(
             map_key(key(KeyCode::End, KeyModifiers::NONE)),

@@ -13,10 +13,12 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use dsh_client::{
-    answer_approval, discover_runtime, post_json, ClientError, ClientEvent, HarnessClient,
-    InitOptions,
+    answer_approval, discover_runtime, list_sessions, post_json, read_session_log, ClientError,
+    ClientEvent, HarnessClient, InitOptions,
 };
-use dsh_tui::views::{ApprovalPanel, CommandHint, ConversationView, InputView, StatusBar};
+use dsh_tui::views::{
+    ApprovalPanel, CommandHint, ConversationView, InputView, SessionListView, StatusBar,
+};
 use dsh_tui::{
     map_event, parse_command, Action, App, AppState, Command, InterruptAction, LoopEvent,
 };
@@ -309,6 +311,7 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     }
     let mut conversation = ConversationView::new();
     let mut input = InputView::new();
+    let mut session_list = SessionListView::default();
     let approval_panel = ApprovalPanel;
     let command_hint = CommandHint;
     let status_bar = StatusBar;
@@ -320,7 +323,13 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
         tokio::select! {
             event = term_rx.recv() => {
                 let Some(LoopEvent::Terminal(event)) = event else { break Ok(()) };
-                match handle_terminal_event(&event, &mut app, &mut input, &mut conversation) {
+                match handle_terminal_event(
+                    &event,
+                    &mut app,
+                    &mut input,
+                    &mut conversation,
+                    &mut session_list,
+                ) {
                     TermResult::Quit => {
                         // Ctrl+C: cancel the running turn on the first press
                         // (through the bridge), quit on the second or when idle.
@@ -331,6 +340,32 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     TermResult::Submit => submit_requested = true,
                     TermResult::Approve => answer_pending_approval(&mut app, true),
                     TermResult::Reject => answer_pending_approval(&mut app, false),
+                    TermResult::ToggleList => refresh_session_list(&mut app, &mut session_list),
+                    TermResult::Restore => {
+                        if let Some(port) = app.bridge_port() {
+                            if let Some(selected) = session_list.selected_session() {
+                                match read_session_log(
+                                    port,
+                                    &selected.id,
+                                    std::time::Duration::from_secs(10),
+                                ) {
+                                    Ok(log) => {
+                                        app.restore_session_log(&selected.id, &log.events);
+                                        app.message =
+                                            Some(format!("restored {}", selected.id));
+                                    }
+                                    Err(e) => {
+                                        app.message = Some(format!("restore failed: {e}"));
+                                    }
+                                }
+                                app.close_session_list();
+                            }
+                        }
+                    }
+                    TermResult::NewSession => {
+                        app.close_session_list();
+                        app.message = Some("type a prompt to start a new session".into());
+                    }
                     TermResult::Continue => {}
                 }
             }
@@ -392,6 +427,12 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     }
                     input.render(chunks[next], frame.buffer_mut());
                     status_bar.render(&app, chunks[next + 1], frame.buffer_mut());
+                    if app.session_list_open {
+                        // The overlay floats above the fixed panes with a
+                        // border frame of its own.
+                        let overlay = frame.area();
+                        session_list.render(overlay, frame.buffer_mut());
+                    }
                 })
                 .map_err(|e| ClientError::Launch(format!("draw: {e}")))?;
             app.mark_clean();
@@ -415,8 +456,31 @@ enum TermResult {
     Approve,
     /// The user rejected the first pending bridge approval.
     Reject,
+    /// Ctrl+R: (re)load the session list and toggle the overlay.
+    ToggleList,
+    /// Enter on a selected session: restore it.
+    Restore,
+    /// n: start a fresh session (close the list).
+    NewSession,
     /// Nothing further to do.
     Continue,
+}
+
+/// Refreshes the session list from the bridge and opens the overlay.
+fn refresh_session_list(app: &mut App, session_list: &mut SessionListView) {
+    let Some(port) = app.bridge_port() else {
+        app.message = Some("no bridge: session list unavailable".into());
+        return;
+    };
+    match list_sessions(port, std::time::Duration::from_secs(10)) {
+        Ok(response) => {
+            session_list.set_sessions(response.sessions);
+            app.toggle_session_list();
+        }
+        Err(e) => {
+            app.message = Some(format!("session list failed: {e}"));
+        }
+    }
 }
 
 /// Answers the first pending bridge approval and clears it from the app.
@@ -519,13 +583,41 @@ async fn handle_submit(
 }
 
 /// Handles one terminal event; editor keys feed the input view, scroll keys
-/// move the conversation, and control keys act on the app.
+/// move the conversation, and control keys act on the app. While the session
+/// list overlay is open, j/k/Enter/n/Esc act on the list instead.
 fn handle_terminal_event(
     event: &TermEvent,
     app: &mut App,
     input: &mut InputView,
     conversation: &mut ConversationView,
+    session_list: &mut SessionListView,
 ) -> TermResult {
+    // The session list overlay owns the keys while open.
+    if app.session_list_open {
+        if let TermEvent::Key(key) = event {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    session_list.move_selection(1);
+                    return TermResult::Continue;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    session_list.move_selection(-1);
+                    return TermResult::Continue;
+                }
+                KeyCode::Enter => return TermResult::Restore,
+                KeyCode::Char('n') => return TermResult::NewSession,
+                KeyCode::Esc | KeyCode::Char('r') => {
+                    if key.code == KeyCode::Char('r') {
+                        return TermResult::ToggleList;
+                    }
+                    app.close_session_list();
+                    return TermResult::Continue;
+                }
+                _ => {}
+            }
+        }
+        return TermResult::Continue;
+    }
     // While an approval is pending, y/n answer it before any editor key.
     if !app.active_approvals().is_empty() {
         if let TermEvent::Key(key) = event {
@@ -541,6 +633,7 @@ fn handle_terminal_event(
             // The loop decides: cancel the running turn first, quit second.
             TermResult::Quit
         }
+        Action::ToggleSessionList => TermResult::ToggleList,
         Action::Submit => TermResult::Submit,
         Action::Newline => {
             input.feed(event);

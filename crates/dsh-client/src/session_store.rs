@@ -96,6 +96,17 @@ impl SessionStore {
             .map(|s| s.status)
             .unwrap_or(SessionStatus::Idle)
     }
+
+    /// Restores a persisted session from its fetched raw event log: folds
+    /// every event into a fresh state and registers the session. The status
+    /// stays idle (no live runtime); subsequent live events fold on top.
+    pub fn restore(&mut self, session_id: &str, events: &[dsh_wire::types::SessionEvent]) {
+        let state = self.ensure(session_id);
+        for event in events {
+            state.apply(event);
+        }
+        state.status = SessionStatus::Idle;
+    }
 }
 
 #[cfg(test)]
@@ -188,5 +199,30 @@ mod tests {
             error: "boom".into(),
         });
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn restore_folds_a_fetched_log_and_keeps_it_idle() {
+        let mut store = SessionStore::new();
+        let events = [
+            serde_json::from_value(json!({
+                "type": "user/message", "seq": 0, "time": 1,
+                "data": {"id": "u1", "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                    "source": {"kind": "user"}}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "type": "turn/end", "seq": 1, "time": 2,
+                "data": {"turn": 1, "reason": {"kind": "completed"}}
+            }))
+            .unwrap(),
+        ];
+        store.restore("old", &events);
+        let state = store.get("old").expect("restored session");
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "hello");
+        assert_eq!(state.last_turn_end_reason.as_deref(), Some("completed"));
+        assert_eq!(state.status, SessionStatus::Idle);
     }
 }

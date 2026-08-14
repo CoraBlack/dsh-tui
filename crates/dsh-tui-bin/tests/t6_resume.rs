@@ -92,6 +92,9 @@ async fn t6_resume_survives_restart_and_follows_up() {
         run_turn_to_completion(&mut first, &mut app).await;
         first.close().await.expect("clean close");
         drop(first);
+        // Drop the first runtime's stale port file so the second bridge's
+        // port is the only one the wait can observe.
+        let _ = std::fs::remove_file(bridge_port_file());
 
         // Second runtime: same session id + root. The SDK server has no
         // memory of the session; the bridge must resume it from persistence.

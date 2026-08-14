@@ -99,6 +99,9 @@ async fn t6_resume_with_approval_history_stays_resumable() {
         }
         first.close().await.expect("clean close");
         drop(first);
+        // Drop the first runtime's stale port file so the second bridge's
+        // port is the only one the wait can observe.
+        let _ = std::fs::remove_file(bridge_port_file());
 
         // Second runtime: the log CONTAINS approval events; resume must
         // still succeed (no wrapper events were written).
