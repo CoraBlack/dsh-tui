@@ -29,6 +29,8 @@ pub enum Action {
     Quit,
     /// Toggle the session list overlay (Ctrl+R).
     ToggleSessionList,
+    /// Toggle the latest assistant reasoning (Tab).
+    ToggleReasoning,
     /// The key is not bound.
     None,
 }
@@ -52,6 +54,7 @@ pub fn map_key(key: KeyEvent) -> Action {
         KeyCode::Char('d') if ctrl => Action::ScrollDown,
         KeyCode::Char('c') if ctrl => Action::Quit,
         KeyCode::Char('r') if ctrl => Action::ToggleSessionList,
+        KeyCode::Tab => Action::ToggleReasoning,
         _ => Action::None,
     }
 }
@@ -113,6 +116,10 @@ mod tests {
         assert_eq!(
             map_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL)),
             Action::ToggleSessionList
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Tab, KeyModifiers::NONE)),
+            Action::ToggleReasoning
         );
         assert_eq!(
             map_key(key(KeyCode::End, KeyModifiers::NONE)),

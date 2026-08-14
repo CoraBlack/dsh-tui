@@ -5,6 +5,8 @@
 //! itself a pure fold of the durable event stream — what the user sees can be
 //! reconstructed from the session log.
 
+use std::collections::HashSet;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -26,9 +28,39 @@ const TOOL_TAG: &str = "🔧";
 pub struct ConversationView {
     /// Lines from the bottom of the rendered text; 0 sticks to the latest.
     pub scroll_offset: usize,
+    /// Tool call ids whose full card is expanded (Enter toggles).
+    expanded_tools: HashSet<String>,
+    /// Message ids whose reasoning is expanded (Tab toggles).
+    expanded_reasoning: HashSet<String>,
 }
 
 impl ConversationView {
+    /// Builds the full (unwrapped) line list for one session's fold state,
+    /// honoring the expanded-tool-card set.
+    fn conversation_lines(&self, state: &SessionState) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        if state.messages.is_empty() && state.streaming.is_none() && state.tool_calls.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "no conversation yet — type a prompt and press Enter",
+                Style::default().fg(Color::DarkGray),
+            )));
+            return lines;
+        }
+        for message in &state.messages {
+            lines.extend(self.message_lines(message));
+        }
+        if let Some(stream) = &state.streaming {
+            lines.extend(streaming_lines(stream));
+        }
+        let tool_lines = state
+            .tool_calls
+            .values()
+            .filter(|call| call.result_text.is_some())
+            .flat_map(|call| tool_card_lines(call, self.expanded_tools.contains(&call.call_id)));
+        lines.extend(tool_lines);
+        lines
+    }
+
     pub fn new() -> Self {
         ConversationView::default()
     }
@@ -48,6 +80,29 @@ impl ConversationView {
         self.scroll_offset = 0;
     }
 
+    /// Toggles one tool call's card between summary and expanded.
+    pub fn toggle_tool(&mut self, call_id: &str) {
+        if !self.expanded_tools.remove(call_id) {
+            self.expanded_tools.insert(call_id.to_string());
+        }
+    }
+
+    /// Toggles the latest assistant message's reasoning between a one-line
+    /// summary and the full text.
+    pub fn toggle_reasoning(&mut self, state: &SessionState) {
+        let Some(message) = state
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant" && !m.reasoning.is_empty())
+        else {
+            return;
+        };
+        if !self.expanded_reasoning.remove(&message.id) {
+            self.expanded_reasoning.insert(message.id.clone());
+        }
+    }
+
     /// Renders the fold state, or a placeholder when no session exists yet;
     /// returns the total wrapped line count (the scrollbar maximum).
     pub fn render(&mut self, state: Option<&SessionState>, area: Rect, buf: &mut Buffer) -> usize {
@@ -59,7 +114,7 @@ impl ConversationView {
             Paragraph::new(placeholder).render(area, buf);
             return 1;
         };
-        let lines = conversation_lines(state);
+        let lines = self.conversation_lines(state);
         let total = wrapped_line_count(&lines, area.width);
 
         // scroll_offset counts lines from the latest content; the paragraph
@@ -83,56 +138,48 @@ impl ConversationView {
 
         total
     }
-}
 
-/// Builds the full (unwrapped) line list for one session's fold state.
-fn conversation_lines(state: &SessionState) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if state.messages.is_empty() && state.streaming.is_none() && state.tool_calls.is_empty() {
+    /// Lines for one committed message: a role-tagged first line, dim
+    /// reasoning (collapsed to one line unless Tab-expanded), then the text.
+    fn message_lines(&self, message: &MessageView) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let (tag, color) = match message.role.as_str() {
+            "user" => (USER_TAG, Color::Cyan),
+            "assistant" => (ASSISTANT_TAG, Color::Green),
+            _ => (TOOL_TAG, Color::Yellow),
+        };
         lines.push(Line::from(Span::styled(
-            "no conversation yet — type a prompt and press Enter",
-            Style::default().fg(Color::DarkGray),
+            format!("{tag} "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         )));
-        return lines;
+        if !message.reasoning.is_empty() {
+            if self.expanded_reasoning.contains(&message.id) {
+                for reasoning_line in message.reasoning.lines() {
+                    lines.push(Line::from(Span::styled(
+                        reasoning_line.to_string(),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            } else {
+                let summary: String = message
+                    .reasoning
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect();
+                lines.push(Line::from(Span::styled(
+                    format!("   ⟳ {summary}  (Tab to expand)"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        for text_line in message.text.lines() {
+            lines.push(Line::from(Span::raw(text_line.to_string())));
+        }
+        lines
     }
-    for message in &state.messages {
-        lines.extend(message_lines(message));
-    }
-    if let Some(stream) = &state.streaming {
-        lines.extend(streaming_lines(stream));
-    }
-    let tool_lines = state
-        .tool_calls
-        .values()
-        .filter(|call| call.result_text.is_some())
-        .map(|call| tool_line(call));
-    lines.extend(tool_lines);
-    lines
-}
-
-/// Lines for one committed message: a role-tagged first line, dim reasoning
-/// (collapse interaction lands in M4), then the visible text.
-fn message_lines(message: &MessageView) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let (tag, color) = match message.role.as_str() {
-        "user" => (USER_TAG, Color::Cyan),
-        "assistant" => (ASSISTANT_TAG, Color::Green),
-        _ => (TOOL_TAG, Color::Yellow),
-    };
-    lines.push(Line::from(Span::styled(
-        format!("{tag} "),
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
-    )));
-    for reasoning_line in message.reasoning.lines() {
-        lines.push(Line::from(Span::styled(
-            reasoning_line.to_string(),
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-    for text_line in message.text.lines() {
-        lines.push(Line::from(Span::raw(text_line.to_string())));
-    }
-    lines
 }
 
 /// Live streaming preview: dim reasoning above visible text.
@@ -158,20 +205,49 @@ fn streaming_lines(stream: &StreamingState) -> Vec<Line<'static>> {
     lines
 }
 
-/// One-line summary of a completed tool call (rich cards land in M4).
-fn tool_line(call: &ToolCallView) -> Line<'static> {
-    let result = call
-        .result_text
-        .as_deref()
-        .unwrap_or("")
+/// Tool card lines: a one-line summary (name + first result line) that
+/// expands with Enter to show arguments and the full result.
+fn tool_card_lines(call: &ToolCallView, expanded: bool) -> Vec<Line<'static>> {
+    let result = call.result_text.as_deref().unwrap_or("");
+    let summary_snippet: String = result
         .lines()
         .next()
-        .unwrap_or("");
-    let snippet: String = result.chars().take(80).collect();
-    Line::from(Span::styled(
-        format!("{TOOL_TAG} {} — {}", call.name, snippet),
-        Style::default().fg(Color::Yellow),
-    ))
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect();
+    let args_snippet: String = call.arguments.chars().take(60).collect();
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{TOOL_TAG} {} {} {}",
+            call.name,
+            if expanded { "▼" } else { "▶" },
+            summary_snippet
+        ),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if expanded {
+        if !args_snippet.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("   args: {args_snippet}"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        for result_line in result.lines() {
+            lines.push(Line::from(Span::styled(
+                format!("   {result_line}"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "   Enter to collapse",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines
 }
 
 /// Computes the wrapped line count of `lines` at `width`, simulating
@@ -323,6 +399,113 @@ mod tests {
         let state = SessionState::new("s1".into());
         let lines = render(Some(&state), 80, 24);
         assert!(lines.join("\n").contains("no conversation yet"));
+    }
+
+    fn state_with_tool(state: &mut SessionState) {
+        apply(state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            state,
+            "tool/call",
+            1,
+            json!({"turn": 1, "step": 1, "callId": "c1", "name": "bash", "arguments": "{\"command\":\"ls\"}"}),
+        );
+        apply(
+            state,
+            "tool/result",
+            2,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "tr1", "role": "tool",
+                "content": [{"type": "tool-result", "toolCallId": "c1",
+                    "content": [{"type": "text", "text": "file.txt"}]}],
+                "source": {"kind": "tool", "toolName": "bash"}
+            }}),
+        );
+        apply(
+            state,
+            "turn/end",
+            3,
+            json!({"turn": 1, "reason": "success"}),
+        );
+    }
+
+    #[test]
+    fn tool_card_summarizes_collapsed_and_expands() {
+        let mut state = SessionState::new("s1".into());
+        state_with_tool(&mut state);
+        let collapsed = render(Some(&state), 80, 24).join("\n");
+        assert!(collapsed.contains("bash"), "{collapsed:?}");
+        assert!(
+            collapsed.contains("file.txt"),
+            "summary shows first result line"
+        );
+        assert!(!collapsed.contains("args:"), "collapsed hides arguments");
+
+        // Expanding reveals the arguments + full result.
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut view = ConversationView::new();
+        view.toggle_tool("c1");
+        terminal
+            .draw(|frame| {
+                view.render(Some(&state), frame.area(), frame.buffer_mut());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let expanded = buffer_lines(&buf).join("\n");
+        assert!(expanded.contains("args:"), "{expanded:?}");
+        assert!(expanded.contains("Enter to collapse"), "{expanded:?}");
+    }
+
+    #[test]
+    fn toggle_tool_is_idempotent() {
+        let mut view = ConversationView::new();
+        view.toggle_tool("c1");
+        view.toggle_tool("c1");
+        // Rendering proves the collapsed state: no args line.
+        let mut state = SessionState::new("s1".into());
+        state_with_tool(&mut state);
+        let lines = render(Some(&state), 80, 24).join("\n");
+        assert!(!lines.contains("args:"));
+    }
+
+    #[test]
+    fn reasoning_collapses_to_summary_and_expands_with_tab() {
+        let mut state = SessionState::new("s1".into());
+        apply(&mut state, "turn/start", 0, json!({"turn": 1}));
+        apply(
+            &mut state,
+            "assistant/message",
+            1,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "a1", "role": "assistant",
+                "content": [
+                    {"type": "reasoning", "text": "first reasoning line\nsecond line"},
+                    {"type": "text", "text": "final answer"}
+                ],
+                "source": {"kind": "model", "provider": "p", "model": "m"}
+            }}),
+        );
+        let collapsed = render(Some(&state), 80, 24).join("\n");
+        assert!(collapsed.contains("first reasoning line"), "{collapsed:?}");
+        assert!(collapsed.contains("Tab to expand"), "{collapsed:?}");
+        assert!(
+            !collapsed.contains("second line"),
+            "collapsed hides the rest"
+        );
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut view = ConversationView::new();
+        view.toggle_reasoning(&state);
+        terminal
+            .draw(|frame| {
+                view.render(Some(&state), frame.area(), frame.buffer_mut());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let expanded = buffer_lines(&buf).join("\n");
+        assert!(expanded.contains("second line"), "{expanded:?}");
+        assert!(!expanded.contains("Tab to expand"), "{expanded:?}");
     }
 
     #[test]

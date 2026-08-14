@@ -383,6 +383,30 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     TermResult::QuestionSubmit => {
                         submit_question_answer(&mut app, &mut question_panel);
                     }
+                    TermResult::ToggleTool => {
+                        // Enter with an empty input toggles the latest
+                        // completed tool card.
+                        let latest = app
+                            .active_state()
+                            .and_then(|state| {
+                                state
+                                    .tool_calls
+                                    .values()
+                                    .filter(|call| call.result_text.is_some())
+                                    .max_by_key(|call| (call.turn, call.step))
+                                    .map(|call| call.call_id.clone())
+                            });
+                        if let Some(call_id) = latest {
+                            conversation.toggle_tool(&call_id);
+                            app.dirty = true;
+                        }
+                    }
+                    TermResult::ToggleReasoning => {
+                        if let Some(state) = app.active_state() {
+                            conversation.toggle_reasoning(state);
+                            app.dirty = true;
+                        }
+                    }
                     TermResult::Continue => {}
                 }
             }
@@ -502,6 +526,11 @@ enum TermResult {
     QuestionToggle,
     /// Enter on the question panel: submit the answers.
     QuestionSubmit,
+    /// Enter with an empty input and completed tool calls: toggle the
+    /// latest tool card.
+    ToggleTool,
+    /// Tab: toggle the latest assistant reasoning.
+    ToggleReasoning,
     /// Nothing further to do.
     Continue,
 }
@@ -742,7 +771,21 @@ fn handle_terminal_event(
             TermResult::Quit
         }
         Action::ToggleSessionList => TermResult::ToggleList,
-        Action::Submit => TermResult::Submit,
+        Action::ToggleReasoning => TermResult::ToggleReasoning,
+        Action::Submit => {
+            // Empty input + completed tool calls: Enter toggles the latest
+            // tool card instead of submitting nothing.
+            if input.is_empty()
+                && app
+                    .active_state()
+                    .map(|state| state.tool_calls.values().any(|c| c.result_text.is_some()))
+                    .unwrap_or(false)
+            {
+                TermResult::ToggleTool
+            } else {
+                TermResult::Submit
+            }
+        }
         Action::Newline => {
             input.feed(event);
             TermResult::Continue
