@@ -635,7 +635,13 @@ fn refresh_session_list(
     match list_sessions(port, std::time::Duration::from_secs(10)) {
         Ok(response) => {
             session_list.set_sessions(response.sessions);
-            app.toggle_session_list();
+            // Open the overlay when closed; refresh in place when already
+            // open (Ctrl+R repeat or auto-repeat must not toggle it off).
+            if !app.session_list_open {
+                app.toggle_session_list();
+            } else {
+                app.dirty = true;
+            }
         }
         Err(e) => {
             app.message = Some(format!("session list failed: {e}"));
@@ -817,12 +823,14 @@ fn handle_terminal_event(
                 }
                 KeyCode::Enter => return TermResult::Restore,
                 KeyCode::Char('n') => return TermResult::NewSession,
-                KeyCode::Esc | KeyCode::Char('r') => {
-                    if key.code == KeyCode::Char('r') {
-                        return TermResult::ToggleList;
-                    }
+                KeyCode::Esc => {
                     app.close_session_list();
                     return TermResult::Continue;
+                }
+                // Ctrl+R while open: refresh the list instead of closing —
+                // key auto-repeat must never toggle the overlay off.
+                KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return TermResult::ToggleList;
                 }
                 _ => {}
             }
@@ -952,6 +960,77 @@ fn handle_terminal_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_views() -> (
+        InputView,
+        ConversationView,
+        SessionListView,
+        QuestionPanelView,
+    ) {
+        (
+            InputView::new(),
+            ConversationView::new(),
+            SessionListView::default(),
+            QuestionPanelView::default(),
+        )
+    }
+
+    fn key_event(code: KeyCode, modifiers: KeyModifiers) -> TermEvent {
+        TermEvent::Key(crossterm::event::KeyEvent::new(code, modifiers))
+    }
+
+    #[test]
+    fn ctrl_r_while_list_open_does_not_close_it() {
+        let mut app = App::new();
+        app.mark_connected();
+        app.toggle_session_list();
+        let (mut input, mut conversation, mut session_list, mut question_panel) = empty_views();
+        // Auto-repeat of Ctrl+R while open must keep the overlay open (the
+        // loop refreshes in place instead of toggling it off).
+        let result = handle_terminal_event(
+            &key_event(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &mut app,
+            &mut input,
+            &mut conversation,
+            &mut session_list,
+            &mut question_panel,
+        );
+        assert!(matches!(result, TermResult::ToggleList));
+        assert!(
+            app.session_list_open,
+            "Ctrl+R repeat must not close the list"
+        );
+    }
+
+    #[test]
+    fn esc_closes_the_list_and_plain_r_does_not() {
+        let mut app = App::new();
+        app.mark_connected();
+        app.toggle_session_list();
+        let (mut input, mut conversation, mut session_list, mut question_panel) = empty_views();
+        // Plain 'r' (no Ctrl) while open is ignored — only Ctrl+R refreshes.
+        let result = handle_terminal_event(
+            &key_event(KeyCode::Char('r'), KeyModifiers::NONE),
+            &mut app,
+            &mut input,
+            &mut conversation,
+            &mut session_list,
+            &mut question_panel,
+        );
+        assert!(matches!(result, TermResult::Continue));
+        assert!(app.session_list_open);
+        // Esc closes.
+        let result = handle_terminal_event(
+            &key_event(KeyCode::Esc, KeyModifiers::NONE),
+            &mut app,
+            &mut input,
+            &mut conversation,
+            &mut session_list,
+            &mut question_panel,
+        );
+        assert!(matches!(result, TermResult::Continue));
+        assert!(!app.session_list_open);
+    }
 
     #[test]
     fn discover_bridge_port_accepts_a_live_port() {
