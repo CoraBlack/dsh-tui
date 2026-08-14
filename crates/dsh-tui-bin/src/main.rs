@@ -407,6 +407,13 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                             app.dirty = true;
                         }
                     }
+                    TermResult::IgnoreApproval => {
+                        // Ignore = cancel the turn; the approval resolves
+                        // cancelled and the panel drains on turn/end.
+                        if interrupt_or_quit(&mut app, &client) {
+                            break Ok(());
+                        }
+                    }
                     TermResult::Continue => {}
                 }
             }
@@ -531,6 +538,9 @@ enum TermResult {
     ToggleTool,
     /// Tab: toggle the latest assistant reasoning.
     ToggleReasoning,
+    /// Esc on a pending approval: ignore it by cancelling the running turn
+    /// (the approval then resolves cancelled on the seam side).
+    IgnoreApproval,
     /// Nothing further to do.
     Continue,
 }
@@ -755,12 +765,14 @@ fn handle_terminal_event(
         }
         return TermResult::Continue;
     }
-    // While an approval is pending, y/n answer it before any editor key.
+    // While an approval is pending, y/n answer it before any editor key;
+    // Esc ignores it (cancels the turn — the approval resolves cancelled).
     if !app.active_approvals().is_empty() {
         if let TermEvent::Key(key) = event {
             match key.code {
                 KeyCode::Char('y') => return TermResult::Approve,
                 KeyCode::Char('n') => return TermResult::Reject,
+                KeyCode::Esc => return TermResult::IgnoreApproval,
                 _ => {}
             }
         }
