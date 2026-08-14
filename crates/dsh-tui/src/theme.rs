@@ -31,7 +31,7 @@ pub enum Role {
 }
 
 /// Palette mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThemeMode {
     Dark,
     Light,

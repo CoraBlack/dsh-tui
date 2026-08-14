@@ -24,6 +24,7 @@ const USER_TAG: &str = "❯";
 const TOOL_TAG: &str = "🔧";
 
 /// One timeline block in render order: a message or a tool card.
+#[derive(Debug, Clone)]
 struct TimelineBlock {
     seq: u64,
     /// Set for collapsible blocks; the clickable summary line within `lines`.
@@ -58,6 +59,70 @@ pub struct ConversationView {
     /// Screen rows (relative to the pane) of collapsible summary lines, for
     /// click-to-toggle. Rebuilt on every render.
     fold_rows: HashMap<u16, FoldTarget>,
+    /// Cached render lines + total from the last build, keyed by a
+    /// fingerprint of everything that affects them. Scroll-only redraws
+    /// (the 30ms tick) reuse the cache instead of rebuilding the whole
+    /// conversation (T8-7: >10k events must stay interactive).
+    cache: Option<RenderCache>,
+}
+
+/// One cached render build: the fingerprint that produced it plus the
+/// timeline blocks, per-block and per-line wrapped row counts, and the
+/// wrapped total.
+#[derive(Debug, Clone)]
+struct RenderCache {
+    fingerprint: u64,
+    blocks: Vec<TimelineBlock>,
+    /// Wrapped row count per block (parallel to `blocks`), so fold-row
+    /// placement never re-measures text on cached redraws.
+    block_rows: Vec<usize>,
+    /// Flattened lines (blocks' lines in order) with their wrapped row
+    /// counts, so windowing never re-measures text on cached redraws.
+    lines: Vec<Line<'static>>,
+    line_rows: Vec<usize>,
+    total: usize,
+}
+
+/// A cheap fingerprint of everything that affects the timeline build:
+/// session contents, the expanded sets, subagent runs, and the pane width.
+/// Scroll-only redraws keep the same fingerprint and reuse the cache.
+fn render_fingerprint(
+    view: &ConversationView,
+    state: &SessionState,
+    theme: &crate::theme::ThemeCtx,
+    subagents: &[dsh_client::SubagentRun],
+    child_states: &dsh_client::SessionStore,
+    width: u16,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.messages.len().hash(&mut hasher);
+    state.messages.iter().for_each(|m| m.seq.hash(&mut hasher));
+    state.tool_calls.len().hash(&mut hasher);
+    state.streaming.is_some().hash(&mut hasher);
+    theme.mode.hash(&mut hasher);
+    theme.no_color.hash(&mut hasher);
+    subagents.len().hash(&mut hasher);
+    for run in subagents {
+        let child_len = child_states
+            .get(&run.child_session_id)
+            .map(|s| s.messages.len())
+            .unwrap_or(0);
+        child_len.hash(&mut hasher);
+    }
+    width.hash(&mut hasher);
+    // The expanded sets change which lines a block renders, so they are
+    // part of the fingerprint.
+    let mut expanded: Vec<&str> = view
+        .expanded_tools
+        .iter()
+        .chain(view.expanded_reasoning.iter())
+        .chain(view.expanded_subagents.iter())
+        .map(String::as_str)
+        .collect();
+    expanded.sort_unstable();
+    expanded.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl ConversationView {
@@ -227,6 +292,7 @@ impl ConversationView {
         child_states: &dsh_client::SessionStore,
     ) -> usize {
         let Some(state) = state else {
+            self.cache = None;
             let placeholder = Line::from(Span::styled(
                 "no session — start typing and press Enter",
                 Style::default().fg(theme.color(crate::theme::Role::Dim)),
@@ -234,23 +300,47 @@ impl ConversationView {
             Paragraph::new(placeholder).render(area, buf);
             return 1;
         };
-        let blocks = self.timeline_blocks(state, theme, subagents, child_states);
-        let lines: Vec<Line<'static>> = blocks
-            .iter()
-            .flat_map(|block| block.lines.iter().cloned())
-            .collect();
-        let total = wrapped_line_count(&lines, area.width);
-
-        // scroll_offset counts lines from the latest content; the paragraph
-        // scrolls from the top, so the offset is inverted and clamped.
+        let fingerprint =
+            render_fingerprint(self, state, theme, subagents, child_states, area.width);
+        let use_cache = self
+            .cache
+            .as_ref()
+            .map(|cache| cache.fingerprint == fingerprint)
+            .unwrap_or(false);
+        if !use_cache {
+            let blocks = self.timeline_blocks(state, theme, subagents, child_states);
+            let block_rows: Vec<usize> = blocks
+                .iter()
+                .map(|block| wrapped_line_count(&block.lines, area.width))
+                .collect();
+            let lines: Vec<Line<'static>> = blocks
+                .iter()
+                .flat_map(|block| block.lines.iter().cloned())
+                .collect();
+            let line_rows: Vec<usize> = lines
+                .iter()
+                .map(|line| wrapped_line_count(std::slice::from_ref(line), area.width))
+                .collect();
+            let total: usize = line_rows.iter().sum();
+            self.cache = Some(RenderCache {
+                fingerprint,
+                blocks,
+                block_rows,
+                lines,
+                line_rows,
+                total,
+            });
+        }
+        let cache = self.cache.as_ref().expect("cache populated");
+        let total = cache.total;
+        // The hit map depends on the rendered layout (scroll + area), so it
+        // is rebuilt every frame, but from the cached per-block row counts.
         let scroll =
             (total.saturating_sub(area.height as usize)).saturating_sub(self.scroll_offset);
-        // Record the pane-relative screen row of every collapsible summary
-        // line (its block's fold_line) for click-to-toggle.
         self.fold_rows.clear();
         {
             let mut content_row = 0usize;
-            for block in &blocks {
+            for (block_index, block) in cache.blocks.iter().enumerate() {
                 if let Some(fold) = &block.fold {
                     let summary = &block.lines[block.fold_line];
                     let summary_rows =
@@ -264,12 +354,33 @@ impl ConversationView {
                         }
                     }
                 }
-                content_row += wrapped_line_count(&block.lines, area.width);
+                content_row += cache.block_rows[block_index];
             }
         }
-        let paragraph = Paragraph::new(lines)
+        // Windowed rendering: only the wrapped rows in [scroll, scroll+height)
+        // are laid out, so a 10k-event session costs O(visible) per redraw.
+        let mut window_lines = Vec::with_capacity(cache.lines.len().min(area.height as usize * 2));
+        let mut window_scroll = 0usize;
+        let mut row_cursor = 0usize;
+        let viewport_bottom = scroll + area.height as usize;
+        for (line_index, line) in cache.lines.iter().enumerate() {
+            let line_rows = cache.line_rows[line_index];
+            let line_start = row_cursor;
+            let line_end = row_cursor + line_rows;
+            row_cursor = line_end;
+            if line_end <= scroll || line_start >= viewport_bottom {
+                continue;
+            }
+            if window_lines.is_empty() {
+                // The first visible line may start mid-wrap; the paragraph
+                // scrolls within the window by the intra-line offset.
+                window_scroll = scroll.saturating_sub(line_start);
+            }
+            window_lines.push(line.clone());
+        }
+        let paragraph = Paragraph::new(window_lines)
             .wrap(Wrap { trim: false })
-            .scroll((scroll as u16, 0))
+            .scroll((window_scroll as u16, 0))
             .block(Block::default().borders(Borders::NONE));
         paragraph.render(area, buf);
 
@@ -1224,5 +1335,103 @@ mod tests {
         // the unwrapped line count.
         let total = render_total(Some(&state), 20, 10);
         assert!(total >= 4, "expected at least 4 wrapped lines, got {total}");
+    }
+
+    /// Builds a session with `pairs` user/assistant turns (each assistant
+    /// message carries reasoning + text), mimicking a long-lived session.
+    fn long_session(pairs: usize) -> SessionState {
+        let mut state = SessionState::new("s1".into());
+        let mut seq = 0u64;
+        for turn in 0..pairs as u64 {
+            apply(
+                &mut state,
+                "user/message",
+                seq,
+                json!({
+                    "id": format!("u{turn}"), "role": "user",
+                    "content": [{"type": "text", "text": format!("prompt {turn}")}],
+                    "source": {"kind": "user"}
+                }),
+            );
+            seq += 1;
+            apply(
+                &mut state,
+                "assistant/message",
+                seq,
+                json!({"turn": turn + 1, "step": 1, "message": {
+                    "id": format!("a{turn}"), "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "text": format!("thinking {turn}\nmore {turn}")},
+                        {"type": "text", "text": format!("answer {turn}")}
+                    ],
+                    "source": {"kind": "model", "provider": "p", "model": "m"}
+                }}),
+            );
+            seq += 1;
+            apply(
+                &mut state,
+                "turn/end",
+                seq,
+                json!({"turn": turn + 1, "reason": {"kind": "completed"}}),
+            );
+            seq += 1;
+        }
+        state
+    }
+
+    #[test]
+    fn ten_thousand_events_render_within_budget() {
+        // T8-7 benchmark record: a 10k-event session (2500 turns x 4 events)
+        // must build its render lines quickly enough to stay interactive at
+        // 30fps (33ms/frame). The first draw pays the full build; every
+        // scroll-only redraw (the 30ms tick) reuses the cached timeline.
+        let state = long_session(2500);
+        let store = dsh_client::SessionStore::new();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut view = ConversationView::new();
+        let theme = theme();
+
+        let started = std::time::Instant::now();
+        terminal
+            .draw(|frame| {
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &[],
+                    &store,
+                );
+            })
+            .unwrap();
+        let build_elapsed = started.elapsed();
+        eprintln!("10k-event full build took {build_elapsed:?}");
+        assert!(
+            build_elapsed < std::time::Duration::from_millis(250),
+            "10k-event build must stay under 250ms, took {build_elapsed:?}"
+        );
+
+        // Scroll-only redraws reuse the cache and must be far cheaper.
+        view.scroll_up(5);
+        let started = std::time::Instant::now();
+        terminal
+            .draw(|frame| {
+                view.render(
+                    Some(&state),
+                    &theme,
+                    frame.area(),
+                    frame.buffer_mut(),
+                    &[],
+                    &store,
+                );
+            })
+            .unwrap();
+        let redraw_elapsed = started.elapsed();
+        eprintln!("10k-event cached redraw took {redraw_elapsed:?}");
+        assert!(
+            redraw_elapsed < std::time::Duration::from_millis(20),
+            "cached redraw must stay under 20ms, took {redraw_elapsed:?}"
+        );
     }
 }

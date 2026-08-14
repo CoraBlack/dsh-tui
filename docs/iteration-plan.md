@@ -109,8 +109,10 @@
 > T5-4 的基础 slash 命令（`/help /quit /policy` + 输入中实时提示）；
 > T8-4 Esc 忽略审批（取消 turn，approval 自然 cancelled）；T8-5 主题
 > （`theme.rs` 语义角色、`DSH_THEME=light|dark`、`NO_COLOR`；256/truecolor
-> 降级交给 crossterm 默认）；T8-6 鼠标滚轮滚动；T8-7 性能留待真实规模
-> 会话（窗口化滚动已就位）。
+> 降级交给 crossterm 默认）；T8-6 鼠标滚轮 + 点击折叠；T8-7 性能：
+> 10k 事件会话（2500 轮）全量构建 36ms、缓存命中重绘 5.3ms（30fps 预算
+> 33ms 内）——渲染行按 fingerprint 缓存（消息/工具/流式/子 agent/展开集合/
+> 宽度），窗口化只布局可见行，滚动重绘复用缓存。
 
 ## T9 质量与分发
 
