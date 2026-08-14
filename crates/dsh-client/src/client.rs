@@ -31,6 +31,9 @@ pub struct InitOptions {
     pub model: String,
     /// Optional positive output-token cap.
     pub max_tokens: Option<u64>,
+    /// Fixed session id instead of a minted one; used to resume a persisted
+    /// session across runtime restarts (integration tests, session restore).
+    pub session_id: Option<String>,
 }
 
 /// Typed events streamed from the runtime, in wire order.
@@ -195,7 +198,7 @@ impl HarnessClient {
             peer,
             events: rx,
             requests: req_rx,
-            session_id: mint_session_id(),
+            session_id: init.session_id.clone().unwrap_or_else(mint_session_id),
             capabilities: result.capabilities,
             process: proc,
             closed: false,

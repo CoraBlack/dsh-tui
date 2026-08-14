@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_ready,
+    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_port,
     wrapper_root, MockSpec,
 };
 use dsh_client::{post_json, HarnessClient, InitOptions};
@@ -48,6 +48,7 @@ async fn m2_cancel_aborts_running_turn_and_client_continues() {
         provider: "deepseek-official".into(),
         model: "deepseek-v4-flash".into(),
         max_tokens: None,
+        session_id: None,
     };
 
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -62,7 +63,7 @@ async fn m2_cancel_aborts_running_turn_and_client_continues() {
         // The bridge broadcasts its loopback port as a session event; fold
         // until the turn is actually running before cancelling — a cancel
         // with no active activity is a no-op.
-        let port = wait_for_bridge_ready(&mut client, Duration::from_secs(30)).await;
+        let port = wait_for_bridge_port(Duration::from_secs(30)).await;
         loop {
             let Some(event) = client.next_event().await else {
                 panic!("event stream closed before turn started");

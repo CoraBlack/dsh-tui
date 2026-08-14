@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_ready,
+    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_port,
     wrapper_root, MockSpec,
 };
 use dsh_client::{post_json, HarnessClient, InitOptions};
@@ -47,6 +47,7 @@ async fn m2_policy_switch_flows_to_fold_and_status_bar() {
         provider: "deepseek-official".into(),
         model: "deepseek-v4-flash".into(),
         max_tokens: None,
+        session_id: None,
     };
 
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -61,7 +62,7 @@ async fn m2_policy_switch_flows_to_fold_and_status_bar() {
         // loopback port; wait for the turn to run so the policy switch lands
         // on a live agent.
         let _ = client.prompt("run it").await.expect("prompt enqueue");
-        let port = wait_for_bridge_ready(&mut client, Duration::from_secs(30)).await;
+        let port = wait_for_bridge_port(Duration::from_secs(30)).await;
         let session_id = client.session_id().to_string();
         loop {
             let Some(event) = client.next_event().await else {

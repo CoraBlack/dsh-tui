@@ -1,23 +1,46 @@
 // tui-bridge.mjs — wrapper-owned cordis plugin: routes approval requests to
 // the TUI over a loopback HTTP channel and streams them back as durable
-// session events; cancels a live agent's active turn or switches its approval
-// policy on demand; broadcasts its loopback port once per created session.
+// session events; cancels a live agent's active turn, switches its approval
+// policy, resumes persisted sessions, and queues follow-up prompts on demand.
 // Composed by configs/tui.cordis.yml; no vendored source is modified.
 // Endpoints: POST /answer {interactionId, decision} — resolve a pending
 // approval (allow|reject); POST /cancel {sessionId} — abort the live agent's
 // active turn ({kind:'user'} cancel cause); POST /policy {sessionId, policy}
-// — switch the agent's approval policy (ask|never) via the service API.
-// Discovery: each created session receives a `tui/bridge-ready {port}` event.
+// — switch the agent's approval policy (ask|never) via the service API;
+// POST /resume {sessionId, provider?, model?, maxTokens?} — load a persisted
+// session and resume an agent on it (T6-0 POC; path B);
+// POST /prompt {sessionId, text} — queue a follow-up turn on a live agent.
+// Port discovery: the loopback port is published to configs/.bridge-port at
+// startup (before any session exists to broadcast on); approval events also
+// carry it. Wrapper events must NOT be appended to session logs — the
+// harness resume path refuses unknown event types (session-log version
+// mechanism), so all bridge state flows over HTTP or known events.
 
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
 export const name = 'tui-bridge'
 export const inject = ['agents', 'approval']
 
 const APPROVAL_POLICIES = new Set(['ask', 'never'])
 
+/** One identified user message in the shape `createUserMessage` produces. */
+function userMessage(text) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  }
+}
+
 export async function apply(ctx) {
+  /** The live root agent for a session id, or undefined. */
+  const liveAgent = (sessionId) =>
+    [...ctx.agents.roots()].find((candidate) => String(candidate.session.id) === sessionId)
+
   // interactionId -> resolve(ApprovalOutcome)
   const pending = new Map()
 
@@ -29,7 +52,7 @@ export async function apply(ctx) {
         void (async () => {
           try {
             const { sessionId } = JSON.parse(body)
-            const agent = [...ctx.agents.roots()].find((candidate) => String(candidate.session.id) === sessionId)
+            const agent = liveAgent(sessionId)
             if (agent === undefined) {
               res.writeHead(404)
               res.end('no live agent for session')
@@ -54,13 +77,67 @@ export async function apply(ctx) {
               res.end('policy must be "ask" or "never"')
               return
             }
-            const agent = [...ctx.agents.roots()].find((candidate) => String(candidate.session.id) === sessionId)
+            const agent = liveAgent(sessionId)
             if (agent === undefined) {
               res.writeHead(404)
               res.end('no live agent for session')
               return
             }
             ctx.approval.setPolicy(agent, policy)
+            res.writeHead(200)
+            res.end('ok')
+          } catch (error) {
+            res.writeHead(500)
+            res.end(error instanceof Error ? error.message : String(error))
+          }
+        })()
+        return
+      }
+      if (req.url === '/resume' && req.method === 'POST') {
+        void (async () => {
+          try {
+            const { sessionId, provider, model, maxTokens } = JSON.parse(body)
+            if (typeof sessionId !== 'string' || sessionId.length === 0) {
+              res.writeHead(400)
+              res.end('sessionId must be a non-empty string')
+              return
+            }
+            if (liveAgent(sessionId) !== undefined) {
+              res.writeHead(409)
+              res.end('session already live')
+              return
+            }
+            const agentOptions = {
+              ...provider === undefined ? {} : { provider },
+              ...model === undefined ? {} : { model },
+              ...maxTokens === undefined ? {} : { maxTokens },
+            }
+            await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions })
+            res.writeHead(200)
+            res.end('ok')
+          } catch (error) {
+            res.writeHead(500)
+            res.end(error instanceof Error ? error.message : String(error))
+          }
+        })()
+        return
+      }
+      if (req.url === '/prompt' && req.method === 'POST') {
+        void (async () => {
+          try {
+            const { sessionId, text } = JSON.parse(body)
+            if (typeof text !== 'string' || text.trim().length === 0) {
+              res.writeHead(400)
+              res.end('text must be a non-empty string')
+              return
+            }
+            const agent = liveAgent(sessionId)
+            if (agent === undefined) {
+              res.writeHead(404)
+              res.end('no live agent for session')
+              return
+            }
+            agent.followup(userMessage(text))
             res.writeHead(200)
             res.end('ok')
           } catch (error) {
@@ -90,6 +167,12 @@ export async function apply(ctx) {
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
+  // Startup port discovery: before ANY session exists there is no
+  // session/created event to broadcast on, yet the TUI may need to list or
+  // resume sessions immediately. Publish the port to a file beside this
+  // plugin as the boot-time channel; the per-session broadcast still carries
+  // it for everything after the first session.
+  writeFileSync(fileURLToPath(new URL('./.bridge-port', import.meta.url)), String(port))
 
   // Terminal answerer: the approval seam's waterfall listener chain stops
   // here (no next() call) for every request in this runtime.
@@ -108,16 +191,6 @@ export async function apply(ctx) {
     return outcome
   }
   ctx.on('approval/request', answerer)
-
-  // Port discovery: each created session carries the bridge's loopback port
-  // as a durable `tui/bridge-ready` event, so the TUI can cancel or answer
-  // before any approval request exists.
-  ctx.on('session/created', (session) => {
-    session.append('tui/bridge-ready', {
-      port,
-      sessionId: String(session.id),
-    })
-  })
 
   return () => {
     server.close()

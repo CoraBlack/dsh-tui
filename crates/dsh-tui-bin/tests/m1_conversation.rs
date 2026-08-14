@@ -60,6 +60,7 @@ async fn m1_streaming_turn_renders_reasoning_and_final_text() {
         provider: "deepseek-official".into(),
         model: "deepseek-v4-flash".into(),
         max_tokens: None,
+        session_id: None,
     };
 
     tokio::time::timeout(Duration::from_secs(90), async {

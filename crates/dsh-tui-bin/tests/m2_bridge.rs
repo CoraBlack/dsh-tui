@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_ready,
+    harness_built, harness_dir, mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_port,
     wrapper_root, MockSpec,
 };
 use dsh_client::{answer_approval, HarnessClient, InitOptions};
@@ -52,6 +52,7 @@ async fn m2_bridge_approval_roundtrip() {
         provider: "deepseek-official".into(),
         model: "deepseek-v4-flash".into(),
         max_tokens: None,
+        session_id: None,
     };
 
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -64,7 +65,7 @@ async fn m2_bridge_approval_roundtrip() {
         app.mark_connected();
 
         // The bridge broadcasts its loopback port as a session event.
-        let port = wait_for_bridge_ready(&mut client, Duration::from_secs(30)).await;
+        let port = wait_for_bridge_port(Duration::from_secs(30)).await;
 
         // Fold events until the bridge approval request surfaces.
         let approval = loop {

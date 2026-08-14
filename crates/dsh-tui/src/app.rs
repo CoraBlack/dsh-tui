@@ -54,6 +54,10 @@ pub struct App {
     /// A user cancel was posted for the in-flight turn; the next Ctrl+C quits
     /// instead of cancelling again. Cleared when the turn settles.
     pub cancel_requested: bool,
+    /// The bridge's loopback port, discovered at startup from
+    /// `configs/.bridge-port` (no session exists yet to carry an event);
+    /// approval events refresh it when present.
+    bridge_port: Option<u16>,
 }
 
 impl App {
@@ -65,6 +69,7 @@ impl App {
             message: None,
             dirty: true,
             cancel_requested: false,
+            bridge_port: None,
         }
     }
 
@@ -156,10 +161,18 @@ impl App {
         removed
     }
 
-    /// The bridge's loopback port for the active session, when known
-    /// (`tui/bridge-ready` broadcast or a `tui/approval-request` event).
+    /// The bridge's loopback port, from the startup discovery file or an
+    /// approval event.
     pub fn bridge_port(&self) -> Option<u16> {
-        self.active_state().and_then(|state| state.bridge_port)
+        self.bridge_port
+            .or_else(|| self.active_state().and_then(|state| state.bridge_port))
+    }
+
+    /// Records the bridge port discovered at startup (read from
+    /// `configs/.bridge-port` before any session exists).
+    pub fn set_bridge_port(&mut self, port: u16) {
+        self.bridge_port = Some(port);
+        self.dirty = true;
     }
 
     /// Marks a user cancel as posted for the in-flight turn.
@@ -367,17 +380,6 @@ mod tests {
         assert!(app.active_state().unwrap().protocol_error.is_none());
     }
 
-    fn bridge_ready(seq: u64) -> ClientEvent {
-        ClientEvent::SessionEvent(SessionEventNotification {
-            session_id: "s1".into(),
-            event: serde_json::from_value(json!({
-                "type": "tui/bridge-ready", "seq": seq, "time": seq,
-                "data": { "port": 49152, "sessionId": "s1" }
-            }))
-            .unwrap(),
-        })
-    }
-
     fn turn_end(seq: u64, reason: serde_json::Value) -> ClientEvent {
         ClientEvent::SessionEvent(SessionEventNotification {
             session_id: "s1".into(),
@@ -389,17 +391,21 @@ mod tests {
         })
     }
 
+    fn with_bridge_port(app: &mut App) {
+        app.set_bridge_port(49152);
+    }
+
     #[test]
-    fn bridge_port_comes_from_bridge_ready() {
+    fn bridge_port_comes_from_startup_discovery() {
         let mut app = App::new();
-        app.apply_client_event(bridge_ready(0));
+        with_bridge_port(&mut app);
         assert_eq!(app.bridge_port(), Some(49152));
     }
 
     #[test]
     fn interrupt_action_cancels_running_turn_with_port() {
         let mut app = App::new();
-        app.apply_client_event(bridge_ready(0));
+        with_bridge_port(&mut app);
         app.apply_client_event(status(SessionStatus::Running));
         assert_eq!(
             app.interrupt_action(),
@@ -417,7 +423,7 @@ mod tests {
             InterruptAction::Quit,
             "running without bridge port"
         );
-        app.apply_client_event(bridge_ready(0));
+        with_bridge_port(&mut app);
         app.apply_client_event(status(SessionStatus::Idle));
         assert_eq!(app.interrupt_action(), InterruptAction::Quit, "idle");
     }
@@ -425,7 +431,7 @@ mod tests {
     #[test]
     fn interrupt_action_quits_after_cancel_was_requested() {
         let mut app = App::new();
-        app.apply_client_event(bridge_ready(0));
+        with_bridge_port(&mut app);
         app.apply_client_event(status(SessionStatus::Running));
         app.mark_cancel_requested();
         assert_eq!(app.interrupt_action(), InterruptAction::Quit);
@@ -434,7 +440,7 @@ mod tests {
     #[test]
     fn cancel_flag_clears_on_turn_settlement_and_abort_is_noted() {
         let mut app = App::new();
-        app.apply_client_event(bridge_ready(0));
+        with_bridge_port(&mut app);
         app.apply_client_event(status(SessionStatus::Running));
         app.mark_cancel_requested();
         assert!(app.cancel_requested);
@@ -454,7 +460,7 @@ mod tests {
     #[test]
     fn cancel_flag_clears_on_any_turn_end() {
         let mut app = App::new();
-        app.apply_client_event(bridge_ready(0));
+        with_bridge_port(&mut app);
         app.apply_client_event(status(SessionStatus::Running));
         app.mark_cancel_requested();
         app.apply_client_event(turn_end(1, json!({"kind": "completed"})));

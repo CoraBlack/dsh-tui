@@ -37,6 +37,7 @@ async fn m0_prompt_roundtrip_streams_durable_events_and_prints_final_text() {
         provider: "deepseek-official".into(),
         model: "deepseek-v4-flash".into(),
         max_tokens: None,
+        session_id: None,
     };
 
     let result = tokio::time::timeout(Duration::from_secs(90), async {
@@ -137,6 +138,7 @@ async fn m0_initialize_failure_reports_runtime_exit() {
         provider: "deepseek-official".into(),
         model: "deepseek-v4-flash".into(),
         max_tokens: None,
+        session_id: None,
     };
     let err = match HarnessClient::spawn(spec, &[], init).await {
         Ok(_) => panic!("expected handshake failure"),
@@ -174,6 +176,7 @@ async fn m0_empty_response_produces_diagnostic_error() {
         provider: "deepseek-official".into(),
         model: "deepseek-v4-flash".into(),
         max_tokens: None,
+        session_id: None,
     };
 
     tokio::time::timeout(Duration::from_secs(90), async {

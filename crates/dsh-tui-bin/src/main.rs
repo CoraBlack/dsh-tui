@@ -167,6 +167,7 @@ fn init_options(args: &Args) -> InitOptions {
         provider: args.provider.clone(),
         model: args.model.clone(),
         max_tokens: args.max_tokens,
+        session_id: None,
     }
 }
 
@@ -298,6 +299,14 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     // The runtime emits no events before the first prompt; without this the
     // app would stay `Booting` and submit would be silently ignored.
     app.mark_connected();
+    // Port discovery before any session exists: the bridge publishes its
+    // loopback port to configs/.bridge-port at startup (approval events
+    // refresh it later).
+    if let Ok(text) = std::fs::read_to_string("configs/.bridge-port") {
+        if let Ok(port) = text.trim().parse::<u16>() {
+            app.set_bridge_port(port);
+        }
+    }
     let mut conversation = ConversationView::new();
     let mut input = InputView::new();
     let approval_panel = ApprovalPanel;

@@ -34,13 +34,34 @@
 
 | # | 任务 | 验收 |
 |---|---|---|
-| T6-0 | **resume 衔接 POC**：读 `sdk/server` 的 `createSession` 对已存在/已持久化 sessionId 的行为，决定路径 A（SDK prompt 复用）或路径 B（bridge `POST /resume` + `agent.followup`）。结论记入本文件 | 源码依据 + 实测记录 |
-| T6-1 | 组合装配 `dsh-session-query-sqlite`（relative 引用）+ `dsh-session-title`（fallback，无 LLM 标题）+ `dsh-session-query` 服务；验证 `ctx.sessionQuery.listSessions()` 可用 | 组合冒烟 |
+| T6-0 | **resume 衔接 POC**：读 `sdk/server` 的 `createSession` 对已存在/已持久化 sessionId 的行为，决定路径 A（SDK prompt 复用）或路径 B（bridge `POST /resume` + `agent.followup`）。结论记入本文件 | 源码依据 + 实测记录 || T6-1 | 组合装配 `dsh-session-query-sqlite`（relative 引用）+ `dsh-session-title`（fallback，无 LLM 标题）+ `dsh-session-query` 服务；验证 `ctx.sessionQuery.listSessions()` 可用 | 组合冒烟 |
 | T6-2 | bridge 端点：`GET /sessions`（`listSessions()` + `readTitleSnapshots()`，newest-first）、`GET /session/{id}`（`readSession()` 原始日志）、`POST /resume {sessionId, cwd?}`（`ctx.agents.resume()`，路径 B 时含 followup） | 冒烟：三个端点返回合法 JSON |
 | T6-3 | dsh-wire 镜像 `tui/session-list` 等广播事件（若 T6-2 走事件而非 HTTP 响应；默认 HTTP 请求-响应，无需新事件） | 视 T6-2 结论 |
 | T6-4 | TUI 会话列表视图：`Ctrl+R` 切换列表/对话；`j/k` 导航、`Enter` 恢复、`n` 新建；恢复 = `GET /session/{id}` → 事件列表经 `SessionState::fold` 回放 → 设为活动会话；状态栏显示恢复中 | 视图快照 + App 单测 |
 | T6-5 | 多会话：`SessionStore` 已支持路由；TUI 维护会话表（本地新建 + bridge 列表），切换 active_session | App 单测 |
 | T6-6 | 集成测试 `tests/m3_sessions.rs`：新会话 → 退出 → 重启 → 列表含旧会话 → 恢复 → 历史逐事件一致 | 集成绿 |
+
+> **T6-0 结论（2026-08 实测）**：**路径 B**。路径 A 排除：SDK `createSession`
+> → `agents.create` → `sessions.prepare(id)` 只查内存 store、不加载磁盘历史
+> （`packages/core/session/src/index.ts:871`），重启用同 id 只会得到空会话；
+> 且 resume 出的 live agent 会让后续 SDK `session/prompt` 撞
+> `agent already registered`。路径 B 可行：`ctx.agents.resume({resumeSessionId,
+> agentOptions})` → persistence coordinator `prepare`（读后端日志、
+> `Session.fromRestore` 重建完整 session）→ `agent.followup(userMessage)`
+> 继续（SDK server `prompt` 同款，`sdk/server/src/server.ts:140`）。SDK
+> server 全局监听 `session/event`，resume 后新事件照样转发；**历史不重放**，
+> 恢复视图需 `GET /session/{id}` 拉全量日志本地 fold（T6-2/T6-4）。
+> 实测：`tests/t6_resume.rs` —— 同一 sessionId + session root 重启 runtime，
+> bridge `POST /resume`（带 provider/model）→ `POST /prompt` → 新 turn
+> completed、fold 干净。
+> **关键发现（resume 前必须修）**：wrapper 自定义事件（`tui/bridge-ready`、
+> `tui/approval-request`）写入 session 日志后，resume 读侧拒绝未知类型
+> （`session-persistence/src/coordinator.ts:1061`，`ignorable` 标记 `session.append`
+> 不暴露、vender 不可改）→ **含 wrapper 事件的日志无法 resume**。已移除
+> `tui/bridge-ready` 广播，端口发现改回 `configs/.bridge-port` 启动文件
+> （TUI 启动读一次 + 审批事件刷新）。`tui/approval-request` 仍写入（T5 通道），
+> 因此**审批过的会话暂不可 resume** —— 待 T6-3 改纯 HTTP/已知事件通道后消除。
+
 
 ## T7 提问桥（ask-user）
 
