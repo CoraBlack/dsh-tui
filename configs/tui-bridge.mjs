@@ -1,10 +1,12 @@
 // tui-bridge.mjs — wrapper-owned cordis plugin: routes approval requests to
 // the TUI over a loopback HTTP channel and streams them back as durable
-// session events; cancels a live agent's active turn on demand. Composed by
-// configs/tui.cordis.yml; no vendored source is modified.
+// session events; cancels a live agent's active turn or switches its approval
+// policy on demand. Composed by configs/tui.cordis.yml; no vendored source is
+// modified.
 // Endpoints: POST /answer {interactionId, decision} — resolve a pending
 // approval (allow|reject); POST /cancel {sessionId} — abort the live agent's
-// active turn ({kind:'user'} cancel cause).
+// active turn ({kind:'user'} cancel cause); POST /policy {sessionId, policy}
+// — switch the agent's approval policy (ask|never) via the service API.
 
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
@@ -12,7 +14,9 @@ import { writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'tui-bridge'
-export const inject = ['agents']
+export const inject = ['agents', 'approval']
+
+const APPROVAL_POLICIES = new Set(['ask', 'never'])
 
 export async function apply(ctx) {
   // interactionId -> resolve(ApprovalOutcome)
@@ -33,6 +37,31 @@ export async function apply(ctx) {
               return
             }
             agent.cancel({ kind: 'user' })
+            res.writeHead(200)
+            res.end('ok')
+          } catch (error) {
+            res.writeHead(500)
+            res.end(error instanceof Error ? error.message : String(error))
+          }
+        })()
+        return
+      }
+      if (req.url === '/policy' && req.method === 'POST') {
+        void (async () => {
+          try {
+            const { sessionId, policy } = JSON.parse(body)
+            if (!APPROVAL_POLICIES.has(policy)) {
+              res.writeHead(400)
+              res.end('policy must be "ask" or "never"')
+              return
+            }
+            const agent = [...ctx.agents.roots()].find((candidate) => String(candidate.session.id) === sessionId)
+            if (agent === undefined) {
+              res.writeHead(404)
+              res.end('no live agent for session')
+              return
+            }
+            ctx.approval.setPolicy(agent, policy)
             res.writeHead(200)
             res.end('ok')
           } catch (error) {

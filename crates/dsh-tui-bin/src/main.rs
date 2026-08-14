@@ -17,7 +17,9 @@ use dsh_client::{
     InitOptions,
 };
 use dsh_tui::views::{ApprovalPanel, ConversationView, InputView, StatusBar};
-use dsh_tui::{map_event, Action, App, AppState, InterruptAction, LoopEvent};
+use dsh_tui::{
+    map_event, parse_command, Action, App, AppState, Command, InterruptAction, LoopEvent,
+};
 use dsh_wire::types::{AssistantMessageEventData, ContentBlock, TurnEndEventData};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
@@ -340,8 +342,7 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
         // A Submit key sends the input buffer only while the app is ready.
         if submit_requested && app.state == AppState::Ready {
             if let Some(text) = input.submit() {
-                client.prompt(&text).await?;
-                app.message = Some("queued".into());
+                handle_submit(&text, &mut app, &mut client).await?;
             }
             submit_requested = false;
         }
@@ -440,6 +441,50 @@ fn interrupt_or_quit(app: &mut App, client: &HarnessClient) -> bool {
             true
         }
     }
+}
+
+/// One submitted line: slash commands run locally (or through the bridge),
+/// everything else is a prompt. Commands never reach the model.
+async fn handle_submit(
+    text: &str,
+    app: &mut App,
+    client: &mut HarnessClient,
+) -> Result<(), ClientError> {
+    match parse_command(text) {
+        Some(Command::Help) => {
+            app.message = Some("/help /quit /policy ask|never".into());
+        }
+        Some(Command::Quit) => {
+            app.request_quit();
+        }
+        Some(Command::Policy { policy }) => {
+            let policy_label = policy.clone();
+            let Some(port) = app.bridge_port() else {
+                app.message = Some("no bridge: /policy unavailable".into());
+                return Ok(());
+            };
+            let body = json!({ "sessionId": client.session_id(), "policy": policy }).to_string();
+            match post_json(port, "/policy", &body, std::time::Duration::from_secs(5)) {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    app.message = Some(format!("policy set to {policy_label}"));
+                }
+                Ok((status, body)) => {
+                    app.message = Some(format!("policy failed: {status} {body}"));
+                }
+                Err(e) => {
+                    app.message = Some(format!("policy failed: {e}"));
+                }
+            }
+        }
+        None if text.starts_with('/') => {
+            app.message = Some(format!("unknown command: {text} (try /help)"));
+        }
+        None => {
+            client.prompt(text).await?;
+            app.message = Some("queued".into());
+        }
+    }
+    Ok(())
 }
 
 /// Handles one terminal event; editor keys feed the input view, scroll keys
