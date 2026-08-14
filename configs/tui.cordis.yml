@@ -1,33 +1,34 @@
-# TUI runtime composition: the jsonrpc-agent plugin tree referenced by
-# RELATIVE paths into the vendored built lib (the wrapper has no bare-name
-# resolution), plus the approval seam and the wrapper-owned tui-bridge plugin
-# that streams approval requests to the TUI over loopback HTTP.
+# TUI runtime composition: the SAME bare plugin list the dsh
+# `examples/jsonrpc-agent/cordis.yml` deployment uses (the dsh plugin list),
+# plus the approval seam and the wrapper-owned tui-bridge/tui-test-ask
+# plugins. Plugin names resolve through the harness module graph, so no
+# vendored source is modified; relative names resolve beside this file.
 # stdout is reserved for JSON-RPC; do not add a console logger or terminal UI.
 
 - id: sdk-jsonrpc-server
-  name: '../vender/deepseek-harness/packages/sdk/server/lib/index.js'
+  name: '@deepseek-ai/dsh-sdk-jsonrpc-server'
   config:
     maxTokensAsSuccess: !!js "process.env.DSH_MAX_TOKENS_AS_SUCCESS === undefined ? true : JSON.parse(process.env.DSH_MAX_TOKENS_AS_SUCCESS)"
 
 # The DeepSeek adapter. Shipped default: full thinking at max effort on every
 # request; the model arrives per session over JSON-RPC.
 - id: llm-deepseek
-  name: '../vender/deepseek-harness/packages/llm/llm-deepseek/lib/index.js'
+  name: '@deepseek-ai/dsh-llm-deepseek'
   config:
     thinking: enabled
     reasoningEffort: max
 
 - id: subprocess
-  name: '../vender/deepseek-harness/packages/subprocess/subprocess-local/lib/index.js'
+  name: '@deepseek-ai/dsh-subprocess-local'
 
 - id: bash
-  name: '../vender/deepseek-harness/packages/shell/bash-local/lib/index.js'
+  name: '@deepseek-ai/dsh-bash-local'
   config:
     cwd: !!js process.env.DSH_CWD ?? process.cwd()
     timeoutMs: 60000
 
 - id: agent-spine
-  name: '../vender/deepseek-harness/packages/examples/agent-spine-demo/lib/index.js'
+  name: '@deepseek-ai/dsh-agent-spine-demo'
   config:
     persona: !!js process.env.DSH_SYSTEM_PROMPT ?? 'You are a coding agent.'
     workspaceContext: false
@@ -38,7 +39,7 @@
     toolJobs: false
 
 - id: sessions
-  name: '../vender/deepseek-harness/packages/session/session-persistence-jsonl/lib/index.js'
+  name: '@deepseek-ai/dsh-session-persistence-jsonl'
   config:
     root: !!js process.env.DSH_SESSION_ROOT ?? './.sessions'
     compression: !!js "process.env.DSH_SNAPSHOT === undefined ? 'zstd' : 'none'"
@@ -46,7 +47,7 @@
 # Deterministic fallback titles (no LLM provider) — the session list needs a
 # human-readable label per session.
 - id: session-title
-  name: '../vender/deepseek-harness/packages/session/session-title/lib/index.js'
+  name: '@deepseek-ai/dsh-session-title'
   config:
     fallbackMaxWords: 12
     fallbackMaxBytes: 96
@@ -55,49 +56,49 @@
 # Unified session-query service over SQLite FTS5: list/read sessions across
 # live + persisted state for the TUI session list (T6).
 - id: session-query-sqlite
-  name: '../vender/deepseek-harness/packages/session-query/session-query-sqlite/lib/index.js'
+  name: '@deepseek-ai/dsh-session-query-sqlite'
   config:
     path: !!js "process.env.DSH_SESSION_QUERY_PATH ?? (process.env.DSH_SESSION_ROOT ?? './.sessions') + '/query.sqlite'"
 
 - id: session-checkpoints
-  name: '../vender/deepseek-harness/packages/session/session-checkpoint-policy/lib/index.js'
+  name: '@deepseek-ai/dsh-session-checkpoint-policy'
 
 - id: subagent
-  name: '../vender/deepseek-harness/packages/subagent/subagent/lib/index.js'
+  name: '@deepseek-ai/dsh-subagent'
 
 - id: subagent-spawn-in-process
-  name: '../vender/deepseek-harness/packages/subagent/subagent-spawn-in-process/lib/index.js'
+  name: '@deepseek-ai/dsh-subagent-spawn-in-process'
   config:
     providerName: spawn
 
 - id: tool-subagent
-  name: '../vender/deepseek-harness/packages/subagent/tool-subagent/lib/index.js'
+  name: '@deepseek-ai/dsh-tool-subagent'
   config:
     provider: spawn
     toolName: subagent
     enableRunInBackground: false
 
 - id: tool-todo
-  name: '../vender/deepseek-harness/packages/todo/tool-todo/lib/index.js'
+  name: '@deepseek-ai/dsh-tool-todo'
   config:
     allowParallelInProgress: true
 
 - id: fs-local
-  name: '../vender/deepseek-harness/packages/fs/fs-local/lib/index.js'
+  name: '@deepseek-ai/dsh-fs-local'
   config:
     cwd: !!js process.env.DSH_CWD ?? process.cwd()
 
 - id: fs-observation-policy
-  name: '../vender/deepseek-harness/packages/fs/fs-observation-policy/lib/index.js'
+  name: '@deepseek-ai/dsh-fs-observation-policy'
 
 - id: tool-fs
-  name: '../vender/deepseek-harness/packages/fs/tool-fs/lib/index.js'
+  name: '@deepseek-ai/dsh-tool-fs'
 
 - id: token-meter
-  name: '../vender/deepseek-harness/packages/llm/token-meter/lib/index.js'
+  name: '@deepseek-ai/dsh-token-meter'
 
 - id: compaction-basic
-  name: '../vender/deepseek-harness/packages/compaction/compaction-basic/lib/index.js'
+  name: '@deepseek-ai/dsh-compaction-basic'
   config:
     thresholdRatio: 0.8
     retainRatio: 0.16
@@ -106,22 +107,22 @@
 
 # Interaction seam + wrapper-owned bridge (approval ask policy).
 - id: approval
-  name: '../vender/deepseek-harness/packages/interaction/user-approval/lib/index.js'
+  name: '@deepseek-ai/dsh-user-approval'
   config:
     policy: ask
 
 # ask-user: the model may pause a turn to ask the human a question; the
 # wrapper bridge provides the UI-side answerer.
 - id: user-questions
-  name: '../vender/deepseek-harness/packages/interaction/user-questions/lib/index.js'
+  name: '@deepseek-ai/dsh-user-questions'
 
 - id: tool-ask-user
-  name: '../vender/deepseek-harness/packages/interaction/tool-ask-user/lib/index.js'
+  name: '@deepseek-ai/dsh-tool-ask-user'
 
 - id: tui-bridge
-  name: './tui-bridge.mjs'
+  name: '@deepseek-ai/dsh-tui-bridge'
 
 # Test seam (inert unless DSH_TEST_ASK_TOOL names a tool): turns that tool's
 # pre-execute decision into a real approval ask for integration tests.
 - id: tui-test-ask
-  name: './tui-test-ask.mjs'
+  name: '@deepseek-ai/dsh-tui-bridge/test-ask'

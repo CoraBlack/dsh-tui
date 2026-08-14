@@ -40,6 +40,9 @@ jobs:
         working-directory: vender/deepseek-harness
         run: node node_modules/typescript/bin/tsc -b tsconfig.host.json
 
+      - name: Link the dsh plugin registry
+        run: node scripts/link-dsh-plugins.mjs
+
       - name: Format check
         run: cargo fmt --all -- --check
 

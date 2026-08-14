@@ -58,6 +58,24 @@ pub fn harness_built(harness: &Path) -> bool {
     runtime_bin(harness).is_file()
 }
 
+/// Ensures the config-dir module anchor exists so bare plugin names in
+/// `configs/tui.cordis.yml` resolve: runs the wrapper linker (idempotent)
+/// when a link is missing.
+pub fn ensure_dsh_plugin_links() {
+    let wrapper = wrapper_root();
+    let anchor =
+        wrapper.join("configs/node_modules/@deepseek-ai/dsh-sdk-jsonrpc-server/package.json");
+    if anchor.is_file() {
+        return;
+    }
+    let status = std::process::Command::new("node")
+        .arg("scripts/link-dsh-plugins.mjs")
+        .current_dir(&wrapper)
+        .status()
+        .expect("spawn plugin linker");
+    assert!(status.success(), "plugin linker failed");
+}
+
 /// Spawns the llm-mock-server via the wrapper launcher (built library, no
 /// child processes) and waits for its `ready` record; returns the child and
 /// the advertised `/v1` base URL.

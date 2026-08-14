@@ -1,0 +1,27 @@
+{
+  "_comment": "The dsh plugin list the TUI composition reuses: bare plugin names -> package directories. The linker (scripts/link-dsh-plugins.mjs) materializes each entry as a junction/symlink under configs/node_modules/@deepseek-ai/<name>, the config-dir module anchor cordis resolves bare names from. Entries mirror the dsh examples/jsonrpc-agent/cordis.yml plugin list plus the wrapper-owned bridge package. Relative targets resolve against this file's directory.",
+  "plugins": [
+    { "name": "@deepseek-ai/dsh-sdk-jsonrpc-server", "target": "../vender/deepseek-harness/packages/sdk/server" },
+    { "name": "@deepseek-ai/dsh-llm-deepseek", "target": "../vender/deepseek-harness/packages/llm/llm-deepseek" },
+    { "name": "@deepseek-ai/dsh-subprocess-local", "target": "../vender/deepseek-harness/packages/subprocess/subprocess-local" },
+    { "name": "@deepseek-ai/dsh-bash-local", "target": "../vender/deepseek-harness/packages/shell/bash-local" },
+    { "name": "@deepseek-ai/dsh-agent-spine-demo", "target": "../vender/deepseek-harness/packages/examples/agent-spine-demo" },
+    { "name": "@deepseek-ai/dsh-session-persistence-jsonl", "target": "../vender/deepseek-harness/packages/session/session-persistence-jsonl" },
+    { "name": "@deepseek-ai/dsh-session-title", "target": "../vender/deepseek-harness/packages/session/session-title" },
+    { "name": "@deepseek-ai/dsh-session-query-sqlite", "target": "../vender/deepseek-harness/packages/session-query/session-query-sqlite" },
+    { "name": "@deepseek-ai/dsh-session-checkpoint-policy", "target": "../vender/deepseek-harness/packages/session/session-checkpoint-policy" },
+    { "name": "@deepseek-ai/dsh-subagent", "target": "../vender/deepseek-harness/packages/subagent/subagent" },
+    { "name": "@deepseek-ai/dsh-subagent-spawn-in-process", "target": "../vender/deepseek-harness/packages/subagent/subagent-spawn-in-process" },
+    { "name": "@deepseek-ai/dsh-tool-subagent", "target": "../vender/deepseek-harness/packages/subagent/tool-subagent" },
+    { "name": "@deepseek-ai/dsh-tool-todo", "target": "../vender/deepseek-harness/packages/todo/tool-todo" },
+    { "name": "@deepseek-ai/dsh-fs-local", "target": "../vender/deepseek-harness/packages/fs/fs-local" },
+    { "name": "@deepseek-ai/dsh-fs-observation-policy", "target": "../vender/deepseek-harness/packages/fs/fs-observation-policy" },
+    { "name": "@deepseek-ai/dsh-tool-fs", "target": "../vender/deepseek-harness/packages/fs/tool-fs" },
+    { "name": "@deepseek-ai/dsh-token-meter", "target": "../vender/deepseek-harness/packages/llm/token-meter" },
+    { "name": "@deepseek-ai/dsh-compaction-basic", "target": "../vender/deepseek-harness/packages/compaction/compaction-basic" },
+    { "name": "@deepseek-ai/dsh-user-approval", "target": "../vender/deepseek-harness/packages/interaction/user-approval" },
+    { "name": "@deepseek-ai/dsh-user-questions", "target": "../vender/deepseek-harness/packages/interaction/user-questions" },
+    { "name": "@deepseek-ai/dsh-tool-ask-user", "target": "../vender/deepseek-harness/packages/interaction/tool-ask-user" },
+    { "name": "@deepseek-ai/dsh-tui-bridge", "target": "./tui-bridge-pkg" }
+  ]
+}

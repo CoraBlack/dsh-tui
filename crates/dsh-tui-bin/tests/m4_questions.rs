@@ -8,8 +8,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    acquire_bridge_lock, bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm,
-    temp_session_root, wait_for_bridge_port, wrapper_root, MockSpec,
+    acquire_bridge_lock, bridge_port_file, ensure_dsh_plugin_links, harness_built, harness_dir,
+    mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_port, wrapper_root, MockSpec,
 };
 use dsh_client::{answer_question, get_pending_questions, HarnessClient, InitOptions};
 use dsh_tui::{App, AppState};
@@ -35,6 +35,7 @@ async fn m4_ask_user_roundtrip_answers_and_completes() {
         );
         return;
     }
+    ensure_dsh_plugin_links();
     // Serialize against other runtime-spawning tests: every bridge publishes
     // its port to the same configs/.bridge-port file.
     let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;

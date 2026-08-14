@@ -1,0 +1,10 @@
+{
+  "name": "@deepseek-ai/dsh-tui-bridge",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./bridge.mjs",
+    "./test-ask": "./test-ask.mjs"
+  }
+}

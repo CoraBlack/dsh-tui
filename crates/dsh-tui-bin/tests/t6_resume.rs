@@ -9,8 +9,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    acquire_bridge_lock, bridge_port_file, harness_built, harness_dir, mock_env, spawn_mock_llm,
-    temp_session_root, wait_for_bridge_port, wrapper_root, MockSpec,
+    acquire_bridge_lock, bridge_port_file, ensure_dsh_plugin_links, harness_built, harness_dir,
+    mock_env, spawn_mock_llm, temp_session_root, wait_for_bridge_port, wrapper_root, MockSpec,
 };
 use dsh_client::{list_sessions, post_json, read_session_log, HarnessClient, InitOptions};
 use dsh_tui::App;
@@ -64,6 +64,7 @@ async fn t6_resume_survives_restart_and_follows_up() {
         return;
     }
 
+    ensure_dsh_plugin_links();
     // Serialize against other runtime-spawning tests: every bridge publishes
     // its port to the same configs/.bridge-port file.
     let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
@@ -258,6 +259,7 @@ async fn t6_tui_restore_follows_up_on_the_restored_session() {
         return;
     }
 
+    ensure_dsh_plugin_links();
     // Serialize against other runtime-spawning tests: every bridge publishes
     // its port to the same configs/.bridge-port file.
     let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
@@ -432,6 +434,7 @@ async fn t6_resume_without_route_fails_the_resumed_turn() {
         return;
     }
 
+    ensure_dsh_plugin_links();
     // Serialize against other runtime-spawning tests: every bridge publishes
     // its port to the same configs/.bridge-port file.
     let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;
@@ -521,6 +524,7 @@ async fn t6_new_session_after_restore_renders_fresh_reply() {
         return;
     }
 
+    ensure_dsh_plugin_links();
     // Serialize against other runtime-spawning tests: every bridge publishes
     // its port to the same configs/.bridge-port file.
     let _bridge_lock = acquire_bridge_lock(Duration::from_secs(600)).await;

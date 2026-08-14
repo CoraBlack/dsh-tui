@@ -200,6 +200,36 @@ fn history_path(args: &Args) -> std::path::PathBuf {
         .join(".tui-history.json")
 }
 
+/// Ensures the config-dir module anchor exists: bare plugin names in
+/// `configs/tui.cordis.yml` resolve from `configs/node_modules`, which the
+/// wrapper linker materializes (junction/symlink per registry entry).
+/// Idempotent; only runs the linker when a link is missing.
+fn ensure_dsh_plugin_links() {
+    let anchor = std::path::Path::new(
+        "configs/node_modules/@deepseek-ai/dsh-sdk-jsonrpc-server/package.json",
+    );
+    if anchor.is_file() {
+        return;
+    }
+    if !std::path::Path::new("configs/plugins.json").is_file() {
+        tracing::warn!(
+            "wrapper plugin registry not found under the current directory; \
+             bare plugin names may fail to resolve (run from the wrapper root)"
+        );
+        return;
+    }
+    match std::process::Command::new("node")
+        .arg("scripts/link-dsh-plugins.mjs")
+        .status()
+    {
+        Ok(status) if status.success() => tracing::info!("dsh plugin links ensured"),
+        other => tracing::warn!(
+            ?other,
+            "plugin linker failed; bare plugin names may fail to resolve"
+        ),
+    }
+}
+
 /// Discovers the bridge's loopback port by polling `config_dir/.bridge-port`
 /// until something listens on the published port or the timeout expires.
 /// The bridge is a child process, so the file may appear after the runtime
@@ -231,6 +261,7 @@ fn discover_bridge_port(
 
 /// One-shot mode: prompt once and print the final assistant text.
 async fn run_headless(args: Args) -> Result<(), ClientError> {
+    ensure_dsh_plugin_links();
     let spec = build_client_spec(&args)?;
     let mut client = HarnessClient::spawn(spec, &[], init_options(&args)).await?;
     tracing::info!(
@@ -330,6 +361,7 @@ async fn run_headless(args: Args) -> Result<(), ClientError> {
 
 /// Interactive mode: the Ratatui event loop over the runtime stream.
 async fn run_tui(args: Args) -> Result<(), ClientError> {
+    ensure_dsh_plugin_links();
     let spec = build_client_spec(&args)?;
     let mut client = HarnessClient::spawn(spec, &[], init_options(&args)).await?;
     tracing::info!(session = %client.session_id(), "runtime connected");
