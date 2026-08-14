@@ -135,9 +135,10 @@
 > （m1 reasoning 帧断言）、审批 y/n ✓（m2_bridge）、运行中取消 ✓
 > （m2_cancel + Ctrl+C 语义）、会话列表/恢复/历史一致 ✓（m3_sessions）、
 > 提问回填 ✓（m4_questions）、resume 含审批历史 ✓（t6_resume_approval）。
-> 无 bridge 组合降级：TUI 不装 bridge 时 `bridge_port` 为 None——取消直接退出、
-> 审批/问题/列表面板不出现（各处理路径先查 `app.bridge_port()`）；真实 key
-> 冒烟留待用户在有密钥环境执行。
+> **无 bridge 组合降级 ✓（m5_no_bridge）**：默认组合（无 tui-bridge）对话
+> 全通、`bridge_port` 为 None、Ctrl+C 直接退出、无审批/问题面板、fold 保持
+> 已知词表；TUI 启动读 `.bridge-port` 文件后做 TCP 连通性检查，残留文件
+> 不再伪造在线桥。真实 key 冒烟留待用户在有密钥环境执行。
 
 ## 关键风险 / 验证点
 

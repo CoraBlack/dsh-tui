@@ -307,10 +307,17 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     app.mark_connected();
     // Port discovery before any session exists: the bridge publishes its
     // loopback port to configs/.bridge-port at startup (approval events
-    // refresh it later).
+    // refresh it later). A stale file from an earlier run with a different
+    // composition must not fake a live bridge, so the port is only accepted
+    // when something actually listens on it.
     if let Ok(text) = std::fs::read_to_string("configs/.bridge-port") {
         if let Ok(port) = text.trim().parse::<u16>() {
-            app.set_bridge_port(port);
+            use std::net::{SocketAddr, TcpStream};
+            use std::time::Duration as StdDuration;
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
+            if TcpStream::connect_timeout(&addr, StdDuration::from_millis(200)).is_ok() {
+                app.set_bridge_port(port);
+            }
         }
     }
     let mut conversation = ConversationView::new();
