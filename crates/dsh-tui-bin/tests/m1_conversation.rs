@@ -17,9 +17,13 @@ fn render_buffer(state: &dsh_client::SessionState, width: u16, height: u16) -> S
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut view = ConversationView::new();
+    let theme = dsh_tui::ThemeCtx {
+        mode: dsh_tui::ThemeMode::Dark,
+        no_color: false,
+    };
     terminal
         .draw(|frame| {
-            view.render(Some(state), frame.area(), frame.buffer_mut());
+            view.render(Some(state), &theme, frame.area(), frame.buffer_mut());
         })
         .unwrap();
     let buf = terminal.backend().buffer().clone();

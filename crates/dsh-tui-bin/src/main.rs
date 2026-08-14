@@ -476,7 +476,15 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     constraints.push(Constraint::Length(1));
                     let chunks = Layout::vertical(constraints).split(frame.area());
                     let mut next = 0;
-                    conversation.render(active, chunks[next], frame.buffer_mut());
+                    conversation.render(
+                        active,
+                        &dsh_tui::ThemeCtx {
+                            mode: app.theme_mode,
+                            no_color: app.no_color,
+                        },
+                        chunks[next],
+                        frame.buffer_mut(),
+                    );
                     next += 1;
                     if approval_height > 0 {
                         approval_panel.render(&approvals, chunks[next], frame.buffer_mut());

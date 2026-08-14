@@ -3,7 +3,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
@@ -21,13 +21,18 @@ impl StatusBar {
 }
 
 fn status_spans(app: &App) -> Vec<Span<'static>> {
+    use crate::theme::Role;
+    let theme = crate::theme::ThemeCtx {
+        mode: app.theme_mode,
+        no_color: app.no_color,
+    };
     let mut spans = Vec::new();
     spans.push(Span::styled(
         format!(" {} ", state_label(app.state)),
         Style::default().fg(if app.state == AppState::Running {
-            Color::Green
+            theme.color(Role::Ok)
         } else {
-            Color::DarkGray
+            theme.color(Role::Dim)
         }),
     ));
     match &app.active_session {
@@ -35,25 +40,29 @@ fn status_spans(app: &App) -> Vec<Span<'static>> {
             let short: String = id.chars().take(12).collect();
             spans.push(Span::styled(
                 format!(" session {short} "),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(theme.color(Role::User)),
             ));
             if let Some(state) = app.active_state() {
                 if let Some(policy) = &state.approval_policy {
                     spans.push(Span::styled(
                         format!(" policy:{policy} "),
-                        Style::default().fg(Color::Magenta),
+                        Style::default().fg(theme.color(Role::Selected)),
                     ));
                 }
                 if let Some(error) = &state.protocol_error {
                     spans.push(Span::styled(
                         format!(" ⚠ {} ", truncate(error, 40)),
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(theme.color(Role::Warning))
+                            .add_modifier(Modifier::BOLD),
                     ));
                 }
                 if !state.reconstruction_ok() {
                     spans.push(Span::styled(
                         " ⚠ log incomplete ",
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(theme.color(Role::Warning))
+                            .add_modifier(Modifier::BOLD),
                     ));
                 }
             }
@@ -61,19 +70,19 @@ fn status_spans(app: &App) -> Vec<Span<'static>> {
         None => {
             spans.push(Span::styled(
                 " no session ",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.color(Role::Dim)),
             ));
         }
     }
     if let Some(message) = &app.message {
         spans.push(Span::styled(
             format!(" {} ", truncate(message, 40)),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(theme.color(Role::Selected)),
         ));
     }
     spans.push(Span::styled(
         " ^U/^D scroll · ^C cancel/quit",
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme.color(Role::Dim)),
     ));
     spans
 }

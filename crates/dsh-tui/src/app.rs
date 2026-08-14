@@ -61,6 +61,10 @@ pub struct App {
     /// The session-list overlay is showing; the loop routes j/k/Enter/n to
     /// the list view instead of the editor.
     pub session_list_open: bool,
+    /// Active palette mode (DSH_THEME env, default dark).
+    pub theme_mode: crate::theme::ThemeMode,
+    /// Whether the environment opts out of color (NO_COLOR convention).
+    pub no_color: bool,
 }
 
 impl App {
@@ -74,6 +78,8 @@ impl App {
             cancel_requested: false,
             bridge_port: None,
             session_list_open: false,
+            theme_mode: crate::theme::mode_from_background(),
+            no_color: crate::theme::no_color_from_env(),
         }
     }
 

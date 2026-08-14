@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
@@ -37,26 +37,32 @@ pub struct ConversationView {
 impl ConversationView {
     /// Builds the full (unwrapped) line list for one session's fold state,
     /// honoring the expanded-tool-card set.
-    fn conversation_lines(&self, state: &SessionState) -> Vec<Line<'static>> {
+    fn conversation_lines(
+        &self,
+        state: &SessionState,
+        theme: &crate::theme::ThemeCtx,
+    ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if state.messages.is_empty() && state.streaming.is_none() && state.tool_calls.is_empty() {
             lines.push(Line::from(Span::styled(
                 "no conversation yet — type a prompt and press Enter",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.color(crate::theme::Role::Dim)),
             )));
             return lines;
         }
         for message in &state.messages {
-            lines.extend(self.message_lines(message));
+            lines.extend(self.message_lines(message, theme));
         }
         if let Some(stream) = &state.streaming {
-            lines.extend(streaming_lines(stream));
+            lines.extend(streaming_lines(stream, theme));
         }
         let tool_lines = state
             .tool_calls
             .values()
             .filter(|call| call.result_text.is_some())
-            .flat_map(|call| tool_card_lines(call, self.expanded_tools.contains(&call.call_id)));
+            .flat_map(|call| {
+                tool_card_lines(call, self.expanded_tools.contains(&call.call_id), theme)
+            });
         lines.extend(tool_lines);
         lines
     }
@@ -105,16 +111,22 @@ impl ConversationView {
 
     /// Renders the fold state, or a placeholder when no session exists yet;
     /// returns the total wrapped line count (the scrollbar maximum).
-    pub fn render(&mut self, state: Option<&SessionState>, area: Rect, buf: &mut Buffer) -> usize {
+    pub fn render(
+        &mut self,
+        state: Option<&SessionState>,
+        theme: &crate::theme::ThemeCtx,
+        area: Rect,
+        buf: &mut Buffer,
+    ) -> usize {
         let Some(state) = state else {
             let placeholder = Line::from(Span::styled(
                 "no session — start typing and press Enter",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.color(crate::theme::Role::Dim)),
             ));
             Paragraph::new(placeholder).render(area, buf);
             return 1;
         };
-        let lines = self.conversation_lines(state);
+        let lines = self.conversation_lines(state, theme);
         let total = wrapped_line_count(&lines, area.width);
 
         // scroll_offset counts lines from the latest content; the paragraph
@@ -141,23 +153,30 @@ impl ConversationView {
 
     /// Lines for one committed message: a role-tagged first line, dim
     /// reasoning (collapsed to one line unless Tab-expanded), then the text.
-    fn message_lines(&self, message: &MessageView) -> Vec<Line<'static>> {
+    fn message_lines(
+        &self,
+        message: &MessageView,
+        theme: &crate::theme::ThemeCtx,
+    ) -> Vec<Line<'static>> {
+        use crate::theme::Role;
         let mut lines = Vec::new();
-        let (tag, color) = match message.role.as_str() {
-            "user" => (USER_TAG, Color::Cyan),
-            "assistant" => (ASSISTANT_TAG, Color::Green),
-            _ => (TOOL_TAG, Color::Yellow),
+        let (tag, role) = match message.role.as_str() {
+            "user" => (USER_TAG, Role::User),
+            "assistant" => (ASSISTANT_TAG, Role::Assistant),
+            _ => (TOOL_TAG, Role::Tool),
         };
         lines.push(Line::from(Span::styled(
             format!("{tag} "),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.color(role))
+                .add_modifier(Modifier::BOLD),
         )));
         if !message.reasoning.is_empty() {
             if self.expanded_reasoning.contains(&message.id) {
                 for reasoning_line in message.reasoning.lines() {
                     lines.push(Line::from(Span::styled(
                         reasoning_line.to_string(),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.color(Role::Dim)),
                     )));
                 }
             } else {
@@ -171,7 +190,7 @@ impl ConversationView {
                     .collect();
                 lines.push(Line::from(Span::styled(
                     format!("   ⟳ {summary}  (Tab to expand)"),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.color(Role::Dim)),
                 )));
             }
         }
@@ -183,19 +202,20 @@ impl ConversationView {
 }
 
 /// Live streaming preview: dim reasoning above visible text.
-fn streaming_lines(stream: &StreamingState) -> Vec<Line<'static>> {
+fn streaming_lines(stream: &StreamingState, theme: &crate::theme::ThemeCtx) -> Vec<Line<'static>> {
+    use crate::theme::Role;
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled(
         "… ",
         Style::default()
-            .fg(Color::Green)
+            .fg(theme.color(Role::Assistant))
             .add_modifier(Modifier::BOLD),
     )));
     if !stream.reasoning.is_empty() {
         for reasoning_line in stream.reasoning.lines() {
             lines.push(Line::from(Span::styled(
                 reasoning_line.to_string(),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.color(Role::Dim)),
             )));
         }
     }
@@ -207,7 +227,12 @@ fn streaming_lines(stream: &StreamingState) -> Vec<Line<'static>> {
 
 /// Tool card lines: a one-line summary (name + first result line) that
 /// expands with Enter to show arguments and the full result.
-fn tool_card_lines(call: &ToolCallView, expanded: bool) -> Vec<Line<'static>> {
+fn tool_card_lines(
+    call: &ToolCallView,
+    expanded: bool,
+    theme: &crate::theme::ThemeCtx,
+) -> Vec<Line<'static>> {
+    use crate::theme::Role;
     let result = call.result_text.as_deref().unwrap_or("");
     let summary_snippet: String = result
         .lines()
@@ -226,25 +251,25 @@ fn tool_card_lines(call: &ToolCallView, expanded: bool) -> Vec<Line<'static>> {
             summary_snippet
         ),
         Style::default()
-            .fg(Color::Yellow)
+            .fg(theme.color(Role::Tool))
             .add_modifier(Modifier::BOLD),
     )));
     if expanded {
         if !args_snippet.is_empty() {
             lines.push(Line::from(Span::styled(
                 format!("   args: {args_snippet}"),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.color(Role::Dim)),
             )));
         }
         for result_line in result.lines() {
             lines.push(Line::from(Span::styled(
                 format!("   {result_line}"),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.color(Role::Dim)),
             )));
         }
         lines.push(Line::from(Span::styled(
             "   Enter to collapse",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.color(Role::Dim)),
         )));
     }
     lines
@@ -342,13 +367,21 @@ mod tests {
             .collect()
     }
 
+    fn theme() -> crate::theme::ThemeCtx {
+        crate::theme::ThemeCtx {
+            mode: crate::theme::ThemeMode::Dark,
+            no_color: false,
+        }
+    }
+
     fn render(state: Option<&SessionState>, width: u16, height: u16) -> Vec<String> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
+        let theme = theme();
         terminal
             .draw(|frame| {
-                view.render(state, frame.area(), frame.buffer_mut());
+                view.render(state, &theme, frame.area(), frame.buffer_mut());
             })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
@@ -359,10 +392,11 @@ mod tests {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
+        let theme = theme();
         let mut total = 0;
         terminal
             .draw(|frame| {
-                total = view.render(state, frame.area(), frame.buffer_mut());
+                total = view.render(state, &theme, frame.area(), frame.buffer_mut());
             })
             .unwrap();
         total
@@ -445,9 +479,10 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
         view.toggle_tool("c1");
+        let theme = theme();
         terminal
             .draw(|frame| {
-                view.render(Some(&state), frame.area(), frame.buffer_mut());
+                view.render(Some(&state), &theme, frame.area(), frame.buffer_mut());
             })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
@@ -497,9 +532,10 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut view = ConversationView::new();
         view.toggle_reasoning(&state);
+        let theme = theme();
         terminal
             .draw(|frame| {
-                view.render(Some(&state), frame.area(), frame.buffer_mut());
+                view.render(Some(&state), &theme, frame.area(), frame.buffer_mut());
             })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
