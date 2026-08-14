@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-client"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "dsh-wire",
  "libc",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-tui"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "crossterm",
  "dsh-client",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-tui-bin"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "crossterm",
  "dsh-client",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-wire"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",

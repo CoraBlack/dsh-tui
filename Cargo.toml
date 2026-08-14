@@ -1,12 +1,3 @@
-[package]
-name = "dsh-tui"
-authors = ["Cora"]
-version = "0.0.1"
-readme = "README.md"
-repository = "https://github.com/CoraBlack/dsh-tui"
-description = "TUI client for deepseek-harness"
-license-file = "LICENSE"
-
 [workspace]
 resolver = "2"
 members = [
@@ -17,9 +8,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
+authors = ["Cora"]
+readme = "README.md"
 license = "MIT"
+keywords = ["deepseek", "deepseek-harness", "terminal", "tui"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
