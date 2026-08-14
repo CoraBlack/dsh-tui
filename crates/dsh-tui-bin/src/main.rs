@@ -13,11 +13,12 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use dsh_client::{
-    answer_approval, discover_runtime, list_sessions, post_json, read_session_log, ClientError,
-    ClientEvent, HarnessClient, InitOptions,
+    answer_approval, answer_question, discover_runtime, get_pending_questions, list_sessions,
+    post_json, read_session_log, ClientError, ClientEvent, HarnessClient, InitOptions,
 };
 use dsh_tui::views::{
-    ApprovalPanel, CommandHint, ConversationView, InputView, SessionListView, StatusBar,
+    ApprovalPanel, CommandHint, ConversationView, InputView, QuestionPanelView, SessionListView,
+    StatusBar,
 };
 use dsh_tui::{
     map_event, parse_command, Action, App, AppState, Command, InterruptAction, LoopEvent,
@@ -312,12 +313,16 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     let mut conversation = ConversationView::new();
     let mut input = InputView::new();
     let mut session_list = SessionListView::default();
+    let mut question_panel = QuestionPanelView::default();
     let approval_panel = ApprovalPanel;
     let command_hint = CommandHint;
     let status_bar = StatusBar;
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(TICK_INTERVAL_MS));
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
     let mut submit_requested = false;
+    // Poll the bridge for pending ask-user questions every N ticks (~500ms);
+    // the ask-user channel is HTTP request-response (no session events).
+    let mut question_poll_tick = 0u32;
 
     let result: Result<(), ClientError> = loop {
         tokio::select! {
@@ -329,6 +334,7 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     &mut input,
                     &mut conversation,
                     &mut session_list,
+                    &mut question_panel,
                 ) {
                     TermResult::Quit => {
                         // Ctrl+C: cancel the running turn on the first press
@@ -366,6 +372,17 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                         app.close_session_list();
                         app.message = Some("type a prompt to start a new session".into());
                     }
+                    TermResult::QuestionMove { dq, do_ } => {
+                        question_panel.move_cursor(dq, do_);
+                        app.dirty = true;
+                    }
+                    TermResult::QuestionToggle => {
+                        question_panel.toggle_cursor();
+                        app.dirty = true;
+                    }
+                    TermResult::QuestionSubmit => {
+                        submit_question_answer(&mut app, &mut question_panel);
+                    }
                     TermResult::Continue => {}
                 }
             }
@@ -377,6 +394,11 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
             }
             _ = ticker.tick() => {
                 app.dirty = true;
+                // ~500ms cadence: 30ms tick * 17.
+                question_poll_tick = question_poll_tick.wrapping_add(1);
+                if question_poll_tick.is_multiple_of(17) {
+                    poll_pending_questions(&mut app, &mut question_panel);
+                }
             }
             _ = &mut ctrl_c => {
                 if interrupt_or_quit(&mut app, &client) {
@@ -399,6 +421,11 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
             // input editor.
             let hint_text = input.text();
             let hint_height = if hint_text.starts_with('/') { 1 } else { 0 };
+            let question_height = if question_panel.pending.is_some() {
+                6
+            } else {
+                0
+            };
             terminal
                 .draw(|frame| {
                     // The conversation slot is ALWAYS present (even with no
@@ -410,6 +437,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     }
                     if hint_height > 0 {
                         constraints.push(Constraint::Length(hint_height as u16));
+                    }
+                    if question_height > 0 {
+                        constraints.push(Constraint::Length(question_height as u16));
                     }
                     constraints.push(Constraint::Length(3));
                     constraints.push(Constraint::Length(1));
@@ -423,6 +453,10 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     }
                     if hint_height > 0 {
                         command_hint.render(&hint_text, chunks[next], frame.buffer_mut());
+                        next += 1;
+                    }
+                    if question_height > 0 {
+                        question_panel.render(chunks[next], frame.buffer_mut());
                         next += 1;
                     }
                     input.render(chunks[next], frame.buffer_mut());
@@ -462,6 +496,12 @@ enum TermResult {
     Restore,
     /// n: start a fresh session (close the list).
     NewSession,
+    /// j/k or Up/Down inside the question panel.
+    QuestionMove { dq: isize, do_: isize },
+    /// space: toggle the option under the question cursor.
+    QuestionToggle,
+    /// Enter on the question panel: submit the answers.
+    QuestionSubmit,
     /// Nothing further to do.
     Continue,
 }
@@ -479,6 +519,55 @@ fn refresh_session_list(app: &mut App, session_list: &mut SessionListView) {
         }
         Err(e) => {
             app.message = Some(format!("session list failed: {e}"));
+        }
+    }
+}
+
+/// Polls the bridge for pending ask-user questions and updates the panel.
+fn poll_pending_questions(app: &mut App, question_panel: &mut QuestionPanelView) {
+    let Some(port) = app.bridge_port() else {
+        return;
+    };
+    match get_pending_questions(port, std::time::Duration::from_secs(2)) {
+        Ok(response) => {
+            let first = response.pending.into_iter().next();
+            let changed = match (&question_panel.pending, &first) {
+                (None, None) => false,
+                (Some(a), Some(b)) => a.ask_id != b.ask_id,
+                _ => true,
+            };
+            if changed {
+                question_panel.set_pending(first);
+                app.dirty = true;
+            }
+        }
+        Err(_) => {
+            // Transient (runtime restarting); keep the panel as-is.
+        }
+    }
+}
+
+/// Submits the pending question's answers over the bridge.
+fn submit_question_answer(app: &mut App, question_panel: &mut QuestionPanelView) {
+    let Some(port) = app.bridge_port() else {
+        return;
+    };
+    let Some(pending) = question_panel.pending.clone() else {
+        return;
+    };
+    let answers = question_panel.answers(&[]);
+    match answer_question(
+        port,
+        &pending.ask_id,
+        &answers,
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(()) => {
+            question_panel.set_pending(None);
+            app.message = Some("question answered".into());
+        }
+        Err(e) => {
+            app.message = Some(format!("question answer failed: {e}"));
         }
     }
 }
@@ -584,13 +673,15 @@ async fn handle_submit(
 
 /// Handles one terminal event; editor keys feed the input view, scroll keys
 /// move the conversation, and control keys act on the app. While the session
-/// list overlay is open, j/k/Enter/n/Esc act on the list instead.
+/// list overlay is open, j/k/Enter/n/Esc act on the list instead; while a
+/// question is pending, j/k/space/Enter act on the question panel.
 fn handle_terminal_event(
     event: &TermEvent,
     app: &mut App,
     input: &mut InputView,
     conversation: &mut ConversationView,
     session_list: &mut SessionListView,
+    question_panel: &mut QuestionPanelView,
 ) -> TermResult {
     // The session list overlay owns the keys while open.
     if app.session_list_open {
@@ -613,6 +704,23 @@ fn handle_terminal_event(
                     app.close_session_list();
                     return TermResult::Continue;
                 }
+                _ => {}
+            }
+        }
+        return TermResult::Continue;
+    }
+    // While a question is pending, its keys own the terminal.
+    if question_panel.pending.is_some() {
+        if let TermEvent::Key(key) = event {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    return TermResult::QuestionMove { dq: 0, do_: 1 };
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    return TermResult::QuestionMove { dq: 0, do_: -1 };
+                }
+                KeyCode::Char(' ') => return TermResult::QuestionToggle,
+                KeyCode::Enter => return TermResult::QuestionSubmit,
                 _ => {}
             }
         }
