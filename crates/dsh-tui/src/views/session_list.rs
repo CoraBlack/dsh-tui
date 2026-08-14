@@ -6,7 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, StatefulWidget};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, StatefulWidget, Widget};
 
 /// The session list overlay model: the entries plus the cursor.
 #[derive(Debug, Default)]
@@ -42,6 +42,10 @@ impl SessionListView {
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
+        // The overlay is opaque: ratatui only repaints cells its widgets
+        // touch, so without this wipe the conversation painted earlier in
+        // the frame would show through every non-item row of the list.
+        Clear.render(area, buf);
         let items: Vec<ListItem> = self
             .sessions
             .iter()
@@ -162,5 +166,23 @@ mod tests {
         view.move_selection(0);
         view.set_sessions(vec![]);
         assert!(view.selected_session().is_none());
+    }
+
+    #[test]
+    fn overlay_wipes_content_painted_behind_it() {
+        // Simulate a conversation frame already in the buffer: every cell of
+        // row 3 holds text. One session renders border rows 0/5, one item at
+        // row 1 and the border columns, so interior row 3 previously kept
+        // the stale text.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 6));
+        for x in 0..20 {
+            buf.cell_mut((x, 3)).unwrap().set_symbol("X");
+        }
+        let mut view = SessionListView::default();
+        view.set_sessions(vec![summary("s1", None, false)]);
+        view.render(Rect::new(0, 0, 20, 6), &mut buf);
+        for x in 1..19 {
+            assert_eq!(buf[(x as u16, 3)].symbol(), " ", "interior cell {x} leaked");
+        }
     }
 }
