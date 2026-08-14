@@ -17,16 +17,18 @@
 | T9 | 质量与分发（fixtures / CI / release / 文档） | 4 | 全部 |
 | 收尾 | 端到端验收清单更新 | 1 | 全部 |
 
-## T5 运行中取消
+## T5 运行中取消 + 基础 slash 命令
 
 | # | 任务 | 验收 |
 |---|---|---|
 | T5-1 | bridge 加 `POST /cancel {sessionId}`：按 `ctx.agents.roots()` 匹配 session → `agent.cancel({ kind: 'user' })`（ACP 桥同款公开 API）→ 200；无匹配 404。移除 `/trigger` 探针 | 组合冒烟：curl 触发取消后 `turn/end reason: cancelled` 出现在事件流 |
 | T5-2 | TUI Ctrl+C 语义：`Running` 且未取消过 → 先 `POST /cancel`（bridge 端口来自最近审批事件或新 `tui/bridge-ready` 广播；无 bridge 组合时直接退出）；已取消过/空闲 → 退出。fold 以 `turn/end reason` 识别取消 | 单测（键位/状态）+ 集成 |
 | T5-3 | 集成测试 `tests/m2_cancel.rs`：真实运行时 + mock `slow_success`（turn 挂起）→ prompt → `POST /cancel` → 断言 cancelled 结算 → 同一客户端继续新 prompt 成功 | 集成绿 |
+| T5-4 | **基础 slash 命令**（用户反馈：`/` 是高频入口，提前）：dsh-tui 新模块 `commands.rs` 纯函数 `parse_command(text) -> Option<Command>`；提交时 `/` 前缀走命令而非 prompt；`/help`、`/quit`、`/policy ask\|never`（经 bridge `POST /policy {sessionId, policy}` → `setApprovalPolicy` 公开 API）；未知命令提示不发送 | 单测（解析表 + 未知命令）+ 集成 |
+| T5-5 | bridge 加 `POST /policy {sessionId, policy}` 端点 + `session/created` 时 append `tui/bridge-ready {port}` | 冒烟：切换后 `approval/policy` 事件更新、状态栏跟随 |
 
-> 端口发现：审批事件已携带 port；取消场景可能先于任何审批发生——bridge 需在
-> `session/created` 时对每个新 session append `tui/bridge-ready {port}`（T5-2 一并做）。
+> 端口发现：审批事件已携带 port；取消/命令场景可能先于任何审批发生——bridge 需在
+> `session/created` 时对每个新 session append `tui/bridge-ready {port}`（T5-5 一并做）。
 
 ## T6 会话管理
 

@@ -3,6 +3,7 @@ target/
 .sessions/
 .cargo/
 .cargo-home/
+node_modules/
 .logs/
 *.log
 configs/.bridge-port
