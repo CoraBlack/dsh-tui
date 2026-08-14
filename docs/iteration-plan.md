@@ -36,8 +36,7 @@
 |---|---|---|
 | T6-0 | **resume 衔接 POC**：读 `sdk/server` 的 `createSession` 对已存在/已持久化 sessionId 的行为，决定路径 A（SDK prompt 复用）或路径 B（bridge `POST /resume` + `agent.followup`）。结论记入本文件 | 源码依据 + 实测记录 || T6-1 | 组合装配 `dsh-session-query-sqlite`（relative 引用）+ `dsh-session-title`（fallback，无 LLM 标题）+ `dsh-session-query` 服务；验证 `ctx.sessionQuery.listSessions()` 可用 | 组合冒烟 |
 | T6-2 | bridge 端点：`GET /sessions`（`listSessions()` + `readTitleSnapshots()`，newest-first）、`GET /session/{id}`（`readSession()` 原始日志）、`POST /resume {sessionId, cwd?}`（`ctx.agents.resume()`，路径 B 时含 followup） | 冒烟：三个端点返回合法 JSON |
-| T6-3 | dsh-wire 镜像 `tui/session-list` 等广播事件（若 T6-2 走事件而非 HTTP 响应；默认 HTTP 请求-响应，无需新事件） | 视 T6-2 结论 |
-| T6-4 | TUI 会话列表视图：`Ctrl+R` 切换列表/对话；`j/k` 导航、`Enter` 恢复、`n` 新建；恢复 = `GET /session/{id}` → 事件列表经 `SessionState::fold` 回放 → 设为活动会话；状态栏显示恢复中 | 视图快照 + App 单测 |
+| T6-3 | ~~dsh-wire 镜像广播事件~~ **已并入 T6-2**：端点走 HTTP 请求-响应（无新事件），T6-2 已实现 | 视 T6-2 结论 || T6-4 | TUI 会话列表视图：`Ctrl+R` 切换列表/对话；`j/k` 导航、`Enter` 恢复、`n` 新建；恢复 = `GET /session/{id}` → 事件列表经 `SessionState::fold` 回放 → 设为活动会话；状态栏显示恢复中 | 视图快照 + App 单测 |
 | T6-5 | 多会话：`SessionStore` 已支持路由；TUI 维护会话表（本地新建 + bridge 列表），切换 active_session | App 单测 |
 | T6-6 | 集成测试 `tests/m3_sessions.rs`：新会话 → 退出 → 重启 → 列表含旧会话 → 恢复 → 历史逐事件一致 | 集成绿 |
 
