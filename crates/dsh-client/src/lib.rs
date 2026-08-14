@@ -8,6 +8,7 @@
 //! session list/read/resume) land on this client when the wire extension ships
 //! in the vendored harness.
 
+pub mod bridge;
 pub mod client;
 pub mod error;
 pub mod launcher;
@@ -15,6 +16,7 @@ pub mod process;
 pub mod session;
 pub mod session_store;
 
+pub use bridge::{answer_approval, post_json, BridgeError};
 pub use client::{ClientEvent, HarnessClient, InitOptions};
 pub use error::ClientError;
 pub use launcher::{discover_runtime, RuntimeSpec};

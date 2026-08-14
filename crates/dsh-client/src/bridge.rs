@@ -1,0 +1,198 @@
+//! Minimal loopback HTTP/1.1 client for the wrapper `tui-bridge` channel.
+//!
+//! The bridge plugin (configs/tui-bridge.mjs) answers approval requests over
+//! a loopback HTTP server; this module posts the human's decision with no
+//! external dependencies (std TcpStream only).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use serde_json::json;
+use thiserror::Error;
+
+/// Errors from the bridge answer channel.
+#[derive(Debug, Error)]
+pub enum BridgeError {
+    #[error("bridge i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The bridge answered with a non-2xx status.
+    #[error("bridge answered {status}: {body}")]
+    Http { status: u16, body: String },
+    #[error("bridge response was not valid HTTP: {0}")]
+    Malformed(String),
+}
+
+/// One JSON POST to `path` on the loopback bridge, returning the status code
+/// and response body. `Connection: close` keeps the response framing trivial.
+pub fn post_json(
+    port: u16,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<(u16, String), BridgeError> {
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = TcpStream::connect(&addr)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    if reader.read_line(&mut status_line)? == 0 {
+        return Err(BridgeError::Malformed("empty status line".into()));
+    }
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let status: u16 = parts
+        .next()
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| BridgeError::Malformed(format!("bad status line: {status_line:?}")))?;
+    if !version.starts_with("HTTP/") {
+        return Err(BridgeError::Malformed(format!("not HTTP: {status_line:?}")));
+    }
+    // Consume headers up to the blank line.
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(BridgeError::Malformed("headers ended early".into()));
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let mut response_body = String::new();
+    reader.read_to_string(&mut response_body)?;
+    Ok((status, response_body))
+}
+
+/// Answers one approval request with `allow`/`reject`.
+pub fn answer_approval(
+    port: u16,
+    interaction_id: &str,
+    allow: bool,
+    timeout: Duration,
+) -> Result<(), BridgeError> {
+    let body = json!({
+        "interactionId": interaction_id,
+        "decision": if allow { "allow" } else { "reject" },
+    })
+    .to_string();
+    let (status, response_body) = post_json(port, "/", &body, timeout)?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(BridgeError::Http {
+            status,
+            body: response_body,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    fn scripted_server(response: &'static [u8]) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = String::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            request.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if request.contains("\r\n\r\n") {
+                                let _ = stream.write_all(response);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(request);
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn posts_json_with_headers_and_parses_200() {
+        let (port, rx) = scripted_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let (status, body) = post_json(
+            port,
+            "/",
+            r#"{"interactionId":"i1","decision":"allow"}"#,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "ok");
+        let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST / HTTP/1.1\r\n"), "{request:?}");
+        assert!(
+            request.contains("Content-Type: application/json"),
+            "{request:?}"
+        );
+        assert!(request.contains("Connection: close"), "{request:?}");
+        assert!(
+            request.contains(&format!(
+                "Content-Length: {}\r\n",
+                r#"{"interactionId":"i1","decision":"allow"}"#.len()
+            )),
+            "{request:?}"
+        );
+        assert!(
+            request.ends_with("\r\n\r\n{\"interactionId\":\"i1\",\"decision\":\"allow\"}"),
+            "{request:?}"
+        );
+    }
+
+    #[test]
+    fn answer_approval_succeeds_on_2xx() {
+        let (port, _rx) = scripted_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        answer_approval(port, "i1", true, Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn answer_approval_surfaces_non_2xx() {
+        let (port, _rx) = scripted_server(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\n\r\nunknown interaction",
+        );
+        let err = answer_approval(port, "ghost", true, Duration::from_secs(5)).unwrap_err();
+        match err {
+            BridgeError::Http { status, body } => {
+                assert_eq!(status, 404);
+                assert_eq!(body, "unknown interaction");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_response_is_rejected() {
+        let (port, _rx) = scripted_server(b"garbage\r\n\r\n");
+        let err = post_json(port, "/", "{}", Duration::from_secs(5)).unwrap_err();
+        assert!(matches!(err, BridgeError::Malformed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn connection_refused_is_an_io_error() {
+        // A port with no listener: bind, read the port, drop the listener.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = post_json(port, "/", "{}", Duration::from_secs(2)).unwrap_err();
+        assert!(matches!(err, BridgeError::Io(_)), "{err:?}");
+    }
+}
