@@ -887,7 +887,9 @@ async fn handle_submit(
 ) -> Result<SubmitAction, ClientError> {
     match parse_command(text) {
         Some(Command::Help) => {
-            app.set_message("/help /quit /policy ask|never /theme dark|light /sessions");
+            app.set_message(
+                "/help /quit /policy ask|never /theme dark|light /sessions /rename <title>",
+            );
             Ok(SubmitAction::None)
         }
         Some(Command::Quit) => {
@@ -901,6 +903,31 @@ async fn handle_submit(
             Ok(SubmitAction::None)
         }
         Some(Command::Sessions) => Ok(SubmitAction::OpenSessionList),
+        Some(Command::Rename { title }) => {
+            // Renames the active (live) session: restore it first when it is
+            // not the one on screen.
+            let Some(port) = app.bridge_port() else {
+                app.set_message("no bridge: /rename unavailable");
+                return Ok(SubmitAction::None);
+            };
+            let body = json!({
+                "sessionId": app.action_session_id(client.session_id()),
+                "title": title,
+            })
+            .to_string();
+            match post_json(port, "/rename", &body, std::time::Duration::from_secs(5)) {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    app.set_message("session renamed");
+                }
+                Ok((status, body)) => {
+                    app.set_message(format!("rename failed: {status} {body}"));
+                }
+                Err(e) => {
+                    app.set_message(format!("rename failed: {e}"));
+                }
+            }
+            Ok(SubmitAction::None)
+        }
         Some(Command::Policy { policy }) => {
             let policy_label = policy.clone();
             let Some(port) = app.bridge_port() else {

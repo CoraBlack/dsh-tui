@@ -11,6 +11,8 @@
 // POST /resume {sessionId, provider?, model?, maxTokens?} — load a persisted
 // session and resume an agent on it (T6-0 POC; path B);
 // POST /prompt {sessionId, text} — queue a follow-up turn on a live agent;
+// POST /rename {sessionId, title} — pin a session title via the session-title
+// service (appends a known `session/title` event, user source);
 // GET /sessions — newest-first session records with titles;
 // GET /session/{id} — one session's complete raw event log;
 // GET /questions — pending user questions (ask-user provider);
@@ -27,7 +29,7 @@ import { writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'tui-bridge'
-export const inject = ['agents', 'approval', 'sessionQuery', 'userQuestions']
+export const inject = ['agents', 'approval', 'sessionQuery', 'userQuestions', 'sessionTitle']
 
 const APPROVAL_POLICIES = new Set(['ask', 'never'])
 
@@ -191,6 +193,38 @@ export async function apply(ctx) {
               return
             }
             agent.followup(userMessage(text))
+            res.writeHead(200)
+            res.end('ok')
+          } catch (error) {
+            res.writeHead(500)
+            res.end(error instanceof Error ? error.message : String(error))
+          }
+        })()
+        return
+      }
+      if (req.url === '/rename' && req.method === 'POST') {
+        void (async () => {
+          try {
+            const { sessionId, title } = JSON.parse(body)
+            if (typeof sessionId !== 'string' || sessionId.length === 0) {
+              res.writeHead(400)
+              res.end('sessionId must be a non-empty string')
+              return
+            }
+            if (typeof title !== 'string' || title.trim().length === 0) {
+              res.writeHead(400)
+              res.end('title must be a non-empty string')
+              return
+            }
+            const agent = liveAgent(sessionId)
+            if (agent === undefined) {
+              res.writeHead(404)
+              res.end('no live agent for session')
+              return
+            }
+            // The service appends a known `session/title` event (user source),
+            // pinning the title so automatic generation stops overriding it.
+            ctx.sessionTitle.rename(agent.session, title)
             res.writeHead(200)
             res.end('ok')
           } catch (error) {

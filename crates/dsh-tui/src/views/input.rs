@@ -103,10 +103,10 @@ impl InputView {
     /// strings), replacing the in-memory history. The caller decides what a
     /// missing file means; unreadable or malformed content is an error.
     pub fn load_history(&mut self, path: &std::path::Path) -> Result<(), String> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        let entries: Vec<String> = serde_json::from_str(&content)
-            .map_err(|e| format!("parse {}: {e}", path.display()))?;
+        let content =
+            std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let entries: Vec<String> =
+            serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))?;
         self.history = entries;
         self.history.truncate(HISTORY_MAX);
         self.history_index = None;
@@ -116,8 +116,8 @@ impl InputView {
     /// Persists the submission history to `path` as a JSON array of prompt
     /// strings (capped at `HISTORY_MAX`).
     pub fn save_history(&self, path: &std::path::Path) -> Result<(), String> {
-        let content = serde_json::to_string(&self.history)
-            .map_err(|e| format!("serialize history: {e}"))?;
+        let content =
+            serde_json::to_string(&self.history).map_err(|e| format!("serialize history: {e}"))?;
         std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
     }
 

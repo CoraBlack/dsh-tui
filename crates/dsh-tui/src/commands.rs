@@ -17,6 +17,8 @@ pub enum Command {
     Theme { mode: crate::theme::ThemeMode },
     /// Open the session-list overlay (same as Ctrl+R).
     Sessions,
+    /// Pin a new title for the active (live) session through the bridge.
+    Rename { title: String },
 }
 
 /// Parses a submitted line into a command. Plain text (no leading `/`), an
@@ -44,12 +46,17 @@ pub fn parse_command(text: &str) -> Option<Command> {
             mode: crate::theme::ThemeMode::Light,
         }),
         ("sessions", []) => Some(Command::Sessions),
+        // The title is the rest of the line, so multi-word titles survive
+        // the whitespace split by rejoining.
+        ("rename", args) if !args.is_empty() => Some(Command::Rename {
+            title: args.join(" "),
+        }),
         _ => None,
     }
 }
 
 /// All recognized command lines, for the live input hint and `/help`.
-pub const COMMAND_LINES: [&str; 7] = [
+pub const COMMAND_LINES: [&str; 8] = [
     "/help",
     "/quit",
     "/policy ask",
@@ -57,6 +64,7 @@ pub const COMMAND_LINES: [&str; 7] = [
     "/theme dark",
     "/theme light",
     "/sessions",
+    "/rename <title>",
 ];
 
 /// The live hint shown while typing: the command lines matching the current
@@ -119,6 +127,23 @@ mod tests {
     }
 
     #[test]
+    fn rename_keeps_multi_word_titles_and_rejects_empty() {
+        assert_eq!(
+            parse_command("/rename plan the next sprint"),
+            Some(Command::Rename {
+                title: "plan the next sprint".into()
+            })
+        );
+        assert_eq!(parse_command("/rename"), None, "missing title");
+        assert_eq!(
+            parse_command("/rename   spaced   out"),
+            Some(Command::Rename {
+                title: "spaced out".into()
+            })
+        );
+    }
+
+    #[test]
     fn plain_text_and_empty_lines_are_not_commands() {
         assert_eq!(parse_command("hello"), None);
         assert_eq!(parse_command(""), None);
@@ -176,7 +201,8 @@ mod tests {
                 "/policy never",
                 "/theme dark",
                 "/theme light",
-                "/sessions"
+                "/sessions",
+                "/rename <title>"
             ])
         );
         assert_eq!(suggest("/p"), Some(vec!["/policy ask", "/policy never"]));

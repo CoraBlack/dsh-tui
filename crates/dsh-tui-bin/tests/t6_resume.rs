@@ -384,6 +384,28 @@ async fn t6_tui_restore_follows_up_on_the_restored_session() {
             "rendered conversation must show the resumed turn: {rendered:?}"
         );
 
+        // Rename the resumed session through the bridge; the title service
+        // pins a known `session/title` event and the list reflects it.
+        let body = json!({
+            "sessionId": persisted_id,
+            "title": "renamed by tui",
+        })
+        .to_string();
+        let (status, response) =
+            post_json(port, "/rename", &body, Duration::from_secs(10)).expect("post /rename");
+        assert_eq!(status, 200, "rename answered {status}: {response}");
+        let listing = list_sessions(port, Duration::from_secs(10)).expect("list sessions");
+        let renamed = listing
+            .sessions
+            .iter()
+            .find(|s| s.id == persisted_id)
+            .unwrap_or_else(|| panic!("renamed session {persisted_id} not listed"));
+        assert_eq!(
+            renamed.title.as_deref(),
+            Some("renamed by tui"),
+            "list must show the pinned title"
+        );
+
         second.close().await.expect("clean close");
     })
     .await
