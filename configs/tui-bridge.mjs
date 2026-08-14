@@ -1,0 +1,91 @@
+// tui-bridge.mjs — wrapper-owned cordis plugin: routes approval requests to
+// the TUI over a loopback HTTP channel and streams them back as durable
+// session events. Composed by configs/tui.cordis.yml; no vendored source is
+// modified. POC stage: one terminal answerer, allow/reject only.
+
+import { createServer } from 'node:http'
+import { randomUUID } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+export const name = 'tui-bridge'
+export const inject = ['agents', 'approval']
+
+export async function apply(ctx) {
+  // interactionId -> resolve(ApprovalOutcome)
+  const pending = new Map()
+
+  const server = createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => { body += chunk })
+    req.on('end', () => {
+      if (req.url === '/trigger' && req.method === 'POST') {
+        void (async () => {
+          try {
+            const { sessionId } = JSON.parse(body)
+            const agent = [...ctx.agents.roots()].find((candidate) => String(candidate.session.id) === sessionId)
+            if (agent === undefined) {
+              res.writeHead(404)
+              res.end('no live agent for session')
+              return
+            }
+            const outcome = await ctx.approval.request({
+              agent,
+              toolName: 'poc-probe',
+              reason: 'POC approval trigger',
+            })
+            res.writeHead(200)
+            res.end(`outcome=${outcome}`)
+          } catch (error) {
+            res.writeHead(500)
+            res.end(error instanceof Error ? error.message : String(error))
+          }
+        })()
+        return
+      }
+      try {
+        const { interactionId, decision } = JSON.parse(body)
+        const resolve = pending.get(interactionId)
+        if (resolve === undefined) {
+          res.writeHead(404)
+          res.end('unknown interaction')
+          return
+        }
+        pending.delete(interactionId)
+        resolve(decision === 'allow' ? 'allowed-once' : 'rejected')
+        res.writeHead(200)
+        res.end('ok')
+      } catch (error) {
+        res.writeHead(400)
+        res.end(error instanceof Error ? error.message : String(error))
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  // POC: publish the loopback port to a file beside this plugin so the probe
+  // can find it; the productized bridge will broadcast it as a session event.
+  writeFileSync(fileURLToPath(new URL('./.bridge-port', import.meta.url)), String(port))
+
+  // Terminal answerer: the approval seam's waterfall listener chain stops
+  // here (no next() call) for every request in this runtime.
+  const answerer = async (req, next) => {
+    const session = req.agent.session
+    const interactionId = `tui-${randomUUID()}`
+    const outcome = new Promise((resolve) => pending.set(interactionId, resolve))
+    session.append('tui/approval-request', {
+      interactionId,
+      port,
+      sessionId: String(session.id),
+      toolName: req.toolName,
+      callId: req.callId ?? null,
+      reason: req.reason ?? null,
+    })
+    return outcome
+  }
+  ctx.on('approval/request', answerer)
+
+  return () => {
+    server.close()
+  }
+}

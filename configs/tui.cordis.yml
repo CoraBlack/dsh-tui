@@ -1,0 +1,98 @@
+# TUI runtime composition: the jsonrpc-agent plugin tree referenced by
+# RELATIVE paths into the vendored built lib (the wrapper has no bare-name
+# resolution), plus the approval seam and the wrapper-owned tui-bridge plugin
+# that streams approval requests to the TUI over loopback HTTP.
+# stdout is reserved for JSON-RPC; do not add a console logger or terminal UI.
+
+- id: sdk-jsonrpc-server
+  name: '../vender/deepseek-harness/packages/sdk/server/lib/index.js'
+  config:
+    maxTokensAsSuccess: !!js "process.env.DSH_MAX_TOKENS_AS_SUCCESS === undefined ? true : JSON.parse(process.env.DSH_MAX_TOKENS_AS_SUCCESS)"
+
+# The DeepSeek adapter. Shipped default: full thinking at max effort on every
+# request; the model arrives per session over JSON-RPC.
+- id: llm-deepseek
+  name: '../vender/deepseek-harness/packages/llm/llm-deepseek/lib/index.js'
+  config:
+    thinking: enabled
+    reasoningEffort: max
+
+- id: subprocess
+  name: '../vender/deepseek-harness/packages/subprocess/subprocess-local/lib/index.js'
+
+- id: bash
+  name: '../vender/deepseek-harness/packages/shell/bash-local/lib/index.js'
+  config:
+    cwd: !!js process.env.DSH_CWD ?? process.cwd()
+    timeoutMs: 60000
+
+- id: agent-spine
+  name: '../vender/deepseek-harness/packages/examples/agent-spine-demo/lib/index.js'
+  config:
+    persona: !!js process.env.DSH_SYSTEM_PROMPT ?? 'You are a coding agent.'
+    workspaceContext: false
+    skills:
+      enabled: false
+    toolBash:
+      enableRunInBackground: false
+    toolJobs: false
+
+- id: sessions
+  name: '../vender/deepseek-harness/packages/session/session-persistence-jsonl/lib/index.js'
+  config:
+    root: !!js process.env.DSH_SESSION_ROOT ?? './.sessions'
+    compression: !!js "process.env.DSH_SNAPSHOT === undefined ? 'zstd' : 'none'"
+
+- id: session-checkpoints
+  name: '../vender/deepseek-harness/packages/session/session-checkpoint-policy/lib/index.js'
+
+- id: subagent
+  name: '../vender/deepseek-harness/packages/subagent/subagent/lib/index.js'
+
+- id: subagent-spawn-in-process
+  name: '../vender/deepseek-harness/packages/subagent/subagent-spawn-in-process/lib/index.js'
+  config:
+    providerName: spawn
+
+- id: tool-subagent
+  name: '../vender/deepseek-harness/packages/subagent/tool-subagent/lib/index.js'
+  config:
+    provider: spawn
+    toolName: subagent
+    enableRunInBackground: false
+
+- id: tool-todo
+  name: '../vender/deepseek-harness/packages/todo/tool-todo/lib/index.js'
+  config:
+    allowParallelInProgress: true
+
+- id: fs-local
+  name: '../vender/deepseek-harness/packages/fs/fs-local/lib/index.js'
+  config:
+    cwd: !!js process.env.DSH_CWD ?? process.cwd()
+
+- id: fs-observation-policy
+  name: '../vender/deepseek-harness/packages/fs/fs-observation-policy/lib/index.js'
+
+- id: tool-fs
+  name: '../vender/deepseek-harness/packages/fs/tool-fs/lib/index.js'
+
+- id: token-meter
+  name: '../vender/deepseek-harness/packages/llm/token-meter/lib/index.js'
+
+- id: compaction-basic
+  name: '../vender/deepseek-harness/packages/compaction/compaction-basic/lib/index.js'
+  config:
+    thresholdRatio: 0.8
+    retainRatio: 0.16
+    maxTokens: 8192
+    compactionRetries: 1
+
+# Interaction seam + wrapper-owned bridge (approval ask policy).
+- id: approval
+  name: '../vender/deepseek-harness/packages/interaction/user-approval/lib/index.js'
+  config:
+    policy: ask
+
+- id: tui-bridge
+  name: './tui-bridge.mjs'
