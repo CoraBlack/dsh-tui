@@ -5,7 +5,7 @@
 - 技术方案：[docs/tui-client-proposal.md](docs/tui-client-proposal.md)
 - 实施计划：[docs/tui-client-plan.md](docs/tui-client-plan.md)
 
-## 当前状态（M0 + M1 完成）
+## 当前状态（M0–M8 / T6–T8 完成）
 
 **M0（脚手架与最小闭环）**
 
@@ -15,13 +15,19 @@
 
 **M1（对话核心）**
 
-- `dsh-client::session` — 事件 fold：消息列表、`assistant/chunk` 流式预览（提交点 `assistant/message` 取代）、工具调用关联、turn/step 计数、turn-end 原因、审批策略、未知事件规则（ignorable 跳过 / required 拒绝重建）、有界事件窗口
-- `dsh-client::session_store` — 多会话路由（首见顺序）
-- `dsh-tui` — App 状态机（Booting/Ready/Running/Quitting）、对话视图（窗口化滚动 + 滚动条 + 已提交 reasoning 暗色展示）、输入视图（tui-textarea 多行 + 历史）、状态栏、键位映射
-- `dsh-tui-bin` — 交互式 TUI 模式（crossterm 事件线程 + tokio select + 30ms tick + Ctrl+C/信号退出，所有路径恢复终端并 dispose 运行时）；`--headless` 保留一次性模式
-- 端到端：真实运行时 `reasoning_success` turn → fold → 渲染帧断言（reasoning + 最终文本）
+- `dsh-client::session` — 事件 fold：消息列表、`assistant/chunk` 流式预览（提交点 `assistant/message` 取代）、工具调用关联（`tool/result` 按嵌套 block 的 call id 匹配）、turn/step 计数、turn-end 原因、审批策略、未知事件规则（ignorable 跳过 / required 拒绝重建）、有界事件窗口
+- `dsh-client::session_store` — 多会话路由 + `restore`（拉取日志本地 fold 回放）
+- `dsh-tui` — App 状态机（Booting/Ready/Running/Quitting）、对话视图（窗口化滚动 + 滚动条 + 工具卡片 + reasoning 折叠）、输入视图（tui-textarea 多行 + 历史）、审批/问题/会话列表面板、状态栏、键位映射、主题（`theme.rs`）
+- `dsh-tui-bin` — 交互式 TUI 模式（crossterm 事件线程 + tokio select + 30ms tick + 鼠标滚轮）；`--headless` 一次性模式
 
-M2 起：审批/取消/会话管理（依赖 vender 内协议扩展，见计划 M2）。
+**M2–M8（bridge 能力，wrapper 插件桥，不改 vender 源码）**
+
+- 审批：真实审批经 `approval/asked` 已知事件流到面板，y/n 回答走 bridge HTTP，Esc 忽略（取消 turn）
+- 运行中取消：Ctrl+C 第一下 `POST /cancel`（`agent.cancel({kind:'user'})`），第二下退出
+- slash 命令：`/help`、`/quit`、`/policy ask|never`（bridge `POST /policy`）+ 输入中实时提示
+- 会话管理：`Ctrl+R` 列表（`GET /sessions` + 标题）、`Enter` 恢复（`GET /session/{id}` → 本地 fold）、`POST /resume` + `/prompt` 续跑；重启后会话可 resume（含审批历史的会话——wrapper 事件已全部移出 session 日志）
+- 提问桥（ask-user）：模型 `ask_user_question` 阻塞 → TUI 每 ~500ms 轮询 `GET /questions` → 面板 j/k/空格/Enter 提交 → `POST /answer-question` 回填
+- 体验：工具卡片（Enter 展开）、reasoning 折叠（Tab）、主题（`DSH_THEME=light|dark`、`NO_COLOR`）、鼠标滚轮
 
 ## 环境与构建
 
@@ -41,12 +47,17 @@ cargo build --workspace
 
 # 3) 运行
 # 交互式 TUI（需要 DEEPSEEK_API_KEY 或 mock 环境）：
-cargo run -p dsh-tui-bin -- --cwd <工作目录>
+cargo run -p dsh-tui-bin -- --cwd <工作目录> --config configs/tui.cordis.yml
 # 一次性 headless（打印最终文本）：
-cargo run -p dsh-tui-bin --headless -- --cwd <工作目录> "你的提示词"
+cargo run -p dsh-tui-bin --headless -- --cwd <工作目录> --config configs/tui.cordis.yml "你的提示词"
+
+# 4) release 构建
+cargo build --release -p dsh-tui-bin
 ```
 
-TUI 键位：`Enter` 发送 / `Alt+Enter` 换行 / `↑↓` 输入历史 / `^U ^D` 滚动对话 / `End` 回到底部 / `^C` 退出。
+TUI 键位：`Enter` 发送（空输入且有工具卡片时展开最近卡片）/ `Alt+Enter` 换行 / `↑↓` 输入历史 / `^U ^D` 滚动 / `End` 回到底部 / `^C` 第一次取消运行中 turn、第二次退出 / `Tab` 展开/折叠 reasoning / `Ctrl+R` 会话列表（`j/k` 移动、`Enter` 恢复、`n` 新建、`Esc` 关闭）/ 审批面板 `y` 允许 `n` 拒绝 `Esc` 忽略 / 问题面板 `j/k` 移动、`空格` 多选切换、`Enter` 提交。鼠标滚轮滚动对话。
+
+环境变量：`DSH_THEME=light|dark`（默认 dark）、`NO_COLOR=1`（禁用颜色）、`DSH_SESSION_ROOT`（会话持久化目录，默认 `./.sessions`）、`DSH_CWD`（bash/fs 工作目录）、`DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`。
 
 ### 本机沙箱注意事项
 
@@ -66,7 +77,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-集成测试（`crates/dsh-tui-bin/tests/`）需要已构建的 harness（`bin.js`），缺失时自动跳过；keyless 场景由 `scripts/mock-llm-launcher.mjs` 驱动 mock 的**构建产物**库（tsx/esbuild 的 spawn 被沙箱封锁，不能走源码入口），无需真实密钥。日志统一写入 `.logs/`（gitignore）。
+集成测试（`crates/dsh-tui-bin/tests/`）需要已构建的 harness（`bin.js`），缺失时自动跳过；keyless 场景由 `scripts/mock-llm-launcher.mjs` 驱动 mock 的**构建产物**库（tsx/esbuild 的 spawn 被沙箱封锁，不能走源码入口），无需真实密钥。日志统一写入 `.logs/`（gitignore）。测试矩阵：m0（roundtrip/空响应诊断）、m1（reasoning 渲染）、m2（审批 roundtrip / 取消 / 策略切换）、m3（会话列表/恢复/历史一致/resume）、m4（ask-user 回填）、t6（resume POC、审批历史 resume）。
+
+CI：`.github/workflows/ci.yml`（fmt + clippy + 全量测试；harness 运行时先构建）。
 
 ## 仓库结构
 
