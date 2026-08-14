@@ -155,3 +155,25 @@
 > ③ 端口发现改回 `configs/.bridge-port` 启动文件（wrapper 事件不能进日志，
 > 广播方案废弃）；④ 降级由 `App::bridge_port()` 为 None 统一承载，各入口
 > 已先查再操作。
+
+## T10 稳定与体验补齐（修复季之后，2026-08）
+
+> 背景：T5–T9 与收尾完成后，连续修复了双事件/渲染/恢复路由/流式冻结等
+> 缺陷；T10 按"先修 bug、再功能、后体验"执行。
+
+| # | 任务 | 状态 |
+|---|---|---|
+| T10-B1 | 修复 Enter 运行中静默锁定自动发送（改为立即排队，SDK followup 与 bridge /prompt 本就支持入队） | ✓ |
+| T10-B2 | 修复恢复会话冻结 UI（`read_session_log` + `/resume` 移入 `spawn_blocking` worker + 结果通道 + 代际计数防陈旧结果抢视图；恢复中状态栏提示 "restoring…"） | ✓ |
+| T10-B3 | 修复状态栏 message 永不清除（`App::set_message` + 每 tick 过期 ~5s；全量调用点迁移） | ✓ |
+| T10-F1 | 输入历史持久化：`configs/.tui-history.json`（无桥组合落 cwd），启动加载、提交保存、上限 100、JSON 数组 | ✓ |
+| T10-F2 | slash 命令扩展：`/theme dark\|light`（本地切换）、`/sessions`（开列表）、`/rename <title>`（bridge `POST /rename` → `ctx.sessionTitle.rename`，append 已知 `session/title` 事件、latest-wins、resume 安全；仅 live 会话） | ✓ |
+| T10-U1 | 会话列表打磨：标题按列宽截断（unicode-width + 省略号）、相对时间（now/5m/3h/2d/日期）、live 置顶后 newest-first | ✓ |
+| T10-U2 | Esc 跳过问题面板（向桥提交空答案，轮询不弹回） | ✓ |
+| T10-待办 | markdown 轻渲染、渲染计时性能护栏、真实 key 冒烟（用户环境） | 未做 |
+
+> **关键事实（调研记录）**：`SessionPersistence` 服务无 delete API（只读只增），
+> 会话删除在 vender 契约内不可行，需上游支持；`session-title` 的
+> `rename(session, title)` 是公开 API，append 已知事件故 resume 安全。
+> 期间累计：201 个测试全绿（42 client + 108 tui + 7 bin + m0×3 + m1 +
+> m2×3 + m3 + m4 + m5 + t6×4 + 29 wire）。
