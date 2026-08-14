@@ -1,8 +1,8 @@
 // tui-bridge.mjs — wrapper-owned cordis plugin: routes approval requests to
 // the TUI over a loopback HTTP channel and streams them back as durable
 // session events; cancels a live agent's active turn, switches its approval
-// policy, resumes persisted sessions, queues follow-up prompts, and serves
-// the session list + raw logs from the session-query service. Composed by
+// policy, resumes persisted sessions, queues follow-up prompts, serves the
+// session list + raw logs, and collects user-question answers. Composed by
 // configs/tui.cordis.yml; no vendored source is modified.
 // Endpoints: POST /answer {interactionId, decision} — resolve a pending
 // approval (allow|reject); POST /cancel {sessionId} — abort the live agent's
@@ -12,7 +12,9 @@
 // session and resume an agent on it (T6-0 POC; path B);
 // POST /prompt {sessionId, text} — queue a follow-up turn on a live agent;
 // GET /sessions — newest-first session records with titles;
-// GET /session/{id} — one session's complete raw event log.
+// GET /session/{id} — one session's complete raw event log;
+// GET /questions — pending user questions (ask-user provider);
+// POST /answer-question {askId, answers} — resolve a pending question.
 // Port discovery: the loopback port is published to configs/.bridge-port at
 // startup (before any session exists to broadcast on); approval events also
 // carry it. Wrapper events must NOT be appended to session logs — the
@@ -25,7 +27,7 @@ import { writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'tui-bridge'
-export const inject = ['agents', 'approval', 'sessionQuery']
+export const inject = ['agents', 'approval', 'sessionQuery', 'userQuestions']
 
 const APPROVAL_POLICIES = new Set(['ask', 'never'])
 
@@ -46,11 +48,59 @@ export async function apply(ctx) {
 
   // interactionId -> resolve(ApprovalOutcome)
   const pending = new Map()
+  // askId -> { questions, resolve(AskUserQuestionAnswer) }
+  const pendingQuestions = new Map()
+
+  // The ask-user UI provider: pause the calling turn until the TUI posts an
+  // answer over HTTP. No wrapper event touches the session log.
+  ctx.userQuestions.registerProvider({
+    async ask(request) {
+      const askId = `tui-q-${randomUUID()}`
+      const outcome = new Promise((resolve) => {
+        pendingQuestions.set(askId, { questions: request.questions, resolve })
+      })
+      return outcome
+    },
+  })
 
   const server = createServer((req, res) => {
     let body = ''
     req.on('data', (chunk) => { body += chunk })
     req.on('end', () => {
+      if (req.url === '/questions' && req.method === 'GET') {
+        const pendingList = [...pendingQuestions.entries()].map(([askId, entry]) => ({
+          askId,
+          questions: entry.questions,
+        }))
+        const payload = JSON.stringify({ pending: pendingList })
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(payload),
+        })
+        res.end(payload)
+        return
+      }
+      if (req.url === '/answer-question' && req.method === 'POST') {
+        void (async () => {
+          try {
+            const { askId, answers } = JSON.parse(body)
+            const entry = pendingQuestions.get(askId)
+            if (entry === undefined) {
+              res.writeHead(404)
+              res.end('unknown question')
+              return
+            }
+            pendingQuestions.delete(askId)
+            entry.resolve({ answers })
+            res.writeHead(200)
+            res.end('ok')
+          } catch (error) {
+            res.writeHead(500)
+            res.end(error instanceof Error ? error.message : String(error))
+          }
+        })()
+        return
+      }
       if (req.url === '/cancel' && req.method === 'POST') {
         void (async () => {
           try {

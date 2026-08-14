@@ -110,6 +110,14 @@
   config:
     policy: ask
 
+# ask-user: the model may pause a turn to ask the human a question; the
+# wrapper bridge provides the UI-side answerer.
+- id: user-questions
+  name: '../vender/deepseek-harness/packages/interaction/user-questions/lib/index.js'
+
+- id: tool-ask-user
+  name: '../vender/deepseek-harness/packages/interaction/tool-ask-user/lib/index.js'
+
 - id: tui-bridge
   name: './tui-bridge.mjs'
 
