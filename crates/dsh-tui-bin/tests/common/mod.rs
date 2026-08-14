@@ -60,7 +60,8 @@ pub fn harness_built(harness: &Path) -> bool {
 
 /// Ensures the config-dir module anchor exists so bare plugin names in
 /// `configs/tui.cordis.yml` resolve: runs the wrapper linker (idempotent)
-/// when a link is missing.
+/// when a link is missing. Not every test binary composes tui.cordis.yml.
+#[allow(dead_code)]
 pub fn ensure_dsh_plugin_links() {
     let wrapper = wrapper_root();
     let anchor =
