@@ -1,5 +1,7 @@
 # dsh-tui — a terminal UI client for DeepSeek Harness
 
+[[中文 README](./README_ZH.md)]
+
 > **⚠️ Work in progress.** This project is under active development and not
 > yet polished: features may be incomplete, layouts may shift, and bugs are
 > expected. Use at your own risk — and please report issues you hit.
