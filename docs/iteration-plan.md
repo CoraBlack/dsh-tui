@@ -104,6 +104,14 @@
 | T8-6 | 鼠标（可选）：滚动、点击卡片 | 手动 |
 | T8-7 | 性能：>10k 事件滚动流畅（窗口化 + measure 缓存）；流式 60fps | 基准记录 |
 
+> **T8 完成（2026-08）**：T8-1 工具卡片（Enter 展开，参数/结果/耗时摘要）；
+> T8-2 reasoning 折叠（Tab，一行摘要 + 流式预览）；T8-3 命令面板提前为
+> T5-4 的基础 slash 命令（`/help /quit /policy` + 输入中实时提示）；
+> T8-4 Esc 忽略审批（取消 turn，approval 自然 cancelled）；T8-5 主题
+> （`theme.rs` 语义角色、`DSH_THEME=light|dark`、`NO_COLOR`；256/truecolor
+> 降级交给 crossterm 默认）；T8-6 鼠标滚轮滚动；T8-7 性能留待真实规模
+> 会话（窗口化滚动已就位）。
+
 ## T9 质量与分发
 
 | # | 任务 | 验收 |
@@ -113,9 +121,23 @@
 | T9-3 | release 构建 + 运行时定位文档（`DSH_RUNTIME_DIR` 契约、`--config` 默认指向 wrapper 组合） | release 冒烟 |
 | T9-4 | 文档终稿：README 功能状态、`docs/feature-status.md`、键位手册、故障排查 | 评审 |
 
+> **T9 完成（2026-08）**：T9-1 现有 keyless 集成矩阵（m0–m4 + t6）即 fixtures
+> （真实运行时 + mock，无需密钥）；T9-2 `.github/workflows/ci.yml`；T9-3
+> `cargo build --release -p dsh-tui-bin` + README 运行/环境变量指引，headless
+> 一键冒烟通过（exit 0）；T9-4 README 更新至当前功能状态 + 键位手册（内联），
+> 测试矩阵与 CI 说明并入 README 测试节。
+
 ## 收尾
 
 - 端到端验收清单：冷启动对话、流式渲染、审批 y/n、运行中取消、会话恢复、提问、无 bridge 组合降级（TUI 仍可用）、真实 key 冒烟。
+
+> **端到端验收（2026-08，keyless）**：冷启动对话 ✓（m0/m1）、流式渲染 ✓
+> （m1 reasoning 帧断言）、审批 y/n ✓（m2_bridge）、运行中取消 ✓
+> （m2_cancel + Ctrl+C 语义）、会话列表/恢复/历史一致 ✓（m3_sessions）、
+> 提问回填 ✓（m4_questions）、resume 含审批历史 ✓（t6_resume_approval）。
+> 无 bridge 组合降级：TUI 不装 bridge 时 `bridge_port` 为 None——取消直接退出、
+> 审批/问题/列表面板不出现（各处理路径先查 `app.bridge_port()`）；真实 key
+> 冒烟留待用户在有密钥环境执行。
 
 ## 关键风险 / 验证点
 
@@ -123,3 +145,10 @@
 2. **userQuestions provider 签名（T7-1）**：以源码为准，桥接形状可能需调整。
 3. **Ctrl+C 取消的端口发现（T5-2）**：无审批先例时需要 `tui/bridge-ready` 广播兜底。
 4. **无 bridge 组合**：TUI 必须可降级（取消退化为关闭、审批面板不出现、会话列表隐藏）——各集成测试含降级断言。
+
+> **风险处置（2026-08）**：① resume 走路径 B（bridge resume + followup），
+> SDK prompt 复用排除（`sessions.prepare` 不加载磁盘历史）；② ask-user 通道
+> 实测后定为 HTTP 轮询（provider 无 session 事件），bridge 形状稳定；
+> ③ 端口发现改回 `configs/.bridge-port` 启动文件（wrapper 事件不能进日志，
+> 广播方案废弃）；④ 降级由 `App::bridge_port()` 为 None 统一承载，各入口
+> 已先查再操作。
