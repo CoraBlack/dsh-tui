@@ -29,6 +29,15 @@ pub enum LoopEvent {
     Tick,
 }
 
+/// What a Ctrl+C press should do, decided purely from app state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptAction {
+    /// Cancel the running turn through the bridge at this port.
+    Cancel { port: u16 },
+    /// Quit: idle, already cancelled, or no bridge composition.
+    Quit,
+}
+
 /// Top-level TUI model.
 #[derive(Debug)]
 pub struct App {
@@ -42,6 +51,9 @@ pub struct App {
     /// Set whenever the renderable state changed; the loop clears it after
     /// each frame.
     pub dirty: bool,
+    /// A user cancel was posted for the in-flight turn; the next Ctrl+C quits
+    /// instead of cancelling again. Cleared when the turn settles.
+    pub cancel_requested: bool,
 }
 
 impl App {
@@ -52,6 +64,7 @@ impl App {
             active_session: None,
             message: None,
             dirty: true,
+            cancel_requested: false,
         }
     }
 
@@ -65,9 +78,30 @@ impl App {
     /// Applies one typed client event: folds it into the store, auto-selects
     /// the first session, recomputes the lifecycle state, and marks dirty.
     pub fn apply_client_event(&mut self, event: ClientEvent) {
+        let turn_settled = matches!(
+            &event,
+            ClientEvent::SessionEvent(n)
+                if n.event.kind == "turn/start" || n.event.kind == "turn/end"
+        );
+        let was_cancelling = self.cancel_requested;
         self.store.apply(&event);
         self.sync_active_session();
         self.refresh_state();
+        if turn_settled {
+            if was_cancelling {
+                if let ClientEvent::SessionEvent(n) = &event {
+                    if n.event.kind == "turn/end"
+                        && self
+                            .active_state()
+                            .map(|s| s.last_turn_end_reason.as_deref() == Some("aborted"))
+                            .unwrap_or(false)
+                    {
+                        self.message = Some("turn cancelled".into());
+                    }
+                }
+            }
+            self.cancel_requested = false;
+        }
         self.dirty = true;
     }
 
@@ -120,6 +154,30 @@ impl App {
             self.dirty = true;
         }
         removed
+    }
+
+    /// The bridge's loopback port for the active session, when known
+    /// (`tui/bridge-ready` broadcast or a `tui/approval-request` event).
+    pub fn bridge_port(&self) -> Option<u16> {
+        self.active_state().and_then(|state| state.bridge_port)
+    }
+
+    /// Marks a user cancel as posted for the in-flight turn.
+    pub fn mark_cancel_requested(&mut self) {
+        self.cancel_requested = true;
+        self.dirty = true;
+    }
+
+    /// What a Ctrl+C press should do: cancel a running, not-yet-cancelled
+    /// turn when a bridge port is known; quit otherwise (idle, already
+    /// cancelled, or no bridge composition).
+    pub fn interrupt_action(&self) -> InterruptAction {
+        if self.state == AppState::Running && !self.cancel_requested {
+            if let Some(port) = self.bridge_port() {
+                return InterruptAction::Cancel { port };
+            }
+        }
+        InterruptAction::Quit
     }
 
     fn sync_active_session(&mut self) {
@@ -307,5 +365,100 @@ mod tests {
         app.apply_client_event(approval_notification(0));
         assert!(app.active_state().unwrap().reconstruction_ok());
         assert!(app.active_state().unwrap().protocol_error.is_none());
+    }
+
+    fn bridge_ready(seq: u64) -> ClientEvent {
+        ClientEvent::SessionEvent(SessionEventNotification {
+            session_id: "s1".into(),
+            event: serde_json::from_value(json!({
+                "type": "tui/bridge-ready", "seq": seq, "time": seq,
+                "data": { "port": 49152, "sessionId": "s1" }
+            }))
+            .unwrap(),
+        })
+    }
+
+    fn turn_end(seq: u64, reason: serde_json::Value) -> ClientEvent {
+        ClientEvent::SessionEvent(SessionEventNotification {
+            session_id: "s1".into(),
+            event: serde_json::from_value(json!({
+                "type": "turn/end", "seq": seq, "time": seq,
+                "data": { "turn": 1, "reason": reason }
+            }))
+            .unwrap(),
+        })
+    }
+
+    #[test]
+    fn bridge_port_comes_from_bridge_ready() {
+        let mut app = App::new();
+        app.apply_client_event(bridge_ready(0));
+        assert_eq!(app.bridge_port(), Some(49152));
+    }
+
+    #[test]
+    fn interrupt_action_cancels_running_turn_with_port() {
+        let mut app = App::new();
+        app.apply_client_event(bridge_ready(0));
+        app.apply_client_event(status(SessionStatus::Running));
+        assert_eq!(
+            app.interrupt_action(),
+            InterruptAction::Cancel { port: 49152 }
+        );
+    }
+
+    #[test]
+    fn interrupt_action_quits_when_idle_or_without_port() {
+        let mut app = App::new();
+        assert_eq!(app.interrupt_action(), InterruptAction::Quit, "booting");
+        app.apply_client_event(status(SessionStatus::Running));
+        assert_eq!(
+            app.interrupt_action(),
+            InterruptAction::Quit,
+            "running without bridge port"
+        );
+        app.apply_client_event(bridge_ready(0));
+        app.apply_client_event(status(SessionStatus::Idle));
+        assert_eq!(app.interrupt_action(), InterruptAction::Quit, "idle");
+    }
+
+    #[test]
+    fn interrupt_action_quits_after_cancel_was_requested() {
+        let mut app = App::new();
+        app.apply_client_event(bridge_ready(0));
+        app.apply_client_event(status(SessionStatus::Running));
+        app.mark_cancel_requested();
+        assert_eq!(app.interrupt_action(), InterruptAction::Quit);
+    }
+
+    #[test]
+    fn cancel_flag_clears_on_turn_settlement_and_abort_is_noted() {
+        let mut app = App::new();
+        app.apply_client_event(bridge_ready(0));
+        app.apply_client_event(status(SessionStatus::Running));
+        app.mark_cancel_requested();
+        assert!(app.cancel_requested);
+
+        // A user-cancelled turn settles as `aborted`; the app notes it and
+        // re-arms the interrupt for the next turn.
+        app.apply_client_event(turn_end(
+            1,
+            json!({"kind": "aborted", "reason": {"kind": "user"}}),
+        ));
+        assert!(!app.cancel_requested);
+        assert_eq!(app.message.as_deref(), Some("turn cancelled"));
+        app.apply_client_event(status(SessionStatus::Idle));
+        assert_eq!(app.interrupt_action(), InterruptAction::Quit, "idle now");
+    }
+
+    #[test]
+    fn cancel_flag_clears_on_any_turn_end() {
+        let mut app = App::new();
+        app.apply_client_event(bridge_ready(0));
+        app.apply_client_event(status(SessionStatus::Running));
+        app.mark_cancel_requested();
+        app.apply_client_event(turn_end(1, json!({"kind": "completed"})));
+        assert!(!app.cancel_requested);
+        assert_eq!(app.message, None, "normal completion is not a cancel note");
     }
 }

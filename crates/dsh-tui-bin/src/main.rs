@@ -13,14 +13,16 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use dsh_client::{
-    answer_approval, discover_runtime, ClientError, ClientEvent, HarnessClient, InitOptions,
+    answer_approval, discover_runtime, post_json, ClientError, ClientEvent, HarnessClient,
+    InitOptions,
 };
 use dsh_tui::views::{ApprovalPanel, ConversationView, InputView, StatusBar};
-use dsh_tui::{map_event, Action, App, AppState, LoopEvent};
+use dsh_tui::{map_event, Action, App, AppState, InterruptAction, LoopEvent};
 use dsh_wire::types::{AssistantMessageEventData, ContentBlock, TurnEndEventData};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::Terminal;
+use serde_json::json;
 use tokio::sync::mpsc;
 
 const DEFAULT_PROVIDER: &str = "deepseek-official";
@@ -307,7 +309,13 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
             event = term_rx.recv() => {
                 let Some(LoopEvent::Terminal(event)) = event else { break Ok(()) };
                 match handle_terminal_event(&event, &mut app, &mut input, &mut conversation) {
-                    TermResult::Quit => break Ok(()),
+                    TermResult::Quit => {
+                        // Ctrl+C: cancel the running turn on the first press
+                        // (through the bridge), quit on the second or when idle.
+                        if interrupt_or_quit(&mut app, &client) {
+                            break Ok(());
+                        }
+                    }
                     TermResult::Submit => submit_requested = true,
                     TermResult::Approve => answer_pending_approval(&mut app, true),
                     TermResult::Reject => answer_pending_approval(&mut app, false),
@@ -324,8 +332,9 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                 app.dirty = true;
             }
             _ = &mut ctrl_c => {
-                app.request_quit();
-                break Ok(());
+                if interrupt_or_quit(&mut app, &client) {
+                    break Ok(());
+                }
             }
         }
         // A Submit key sends the input buffer only while the app is ready.
@@ -405,6 +414,34 @@ fn answer_pending_approval(app: &mut App, allow: bool) {
     }
 }
 
+/// One Ctrl+C: cancels the running turn through the bridge on the first
+/// press, quits on the second or when idle (or without a bridge). Returns
+/// true when the app should quit.
+fn interrupt_or_quit(app: &mut App, client: &HarnessClient) -> bool {
+    match app.interrupt_action() {
+        InterruptAction::Cancel { port } => {
+            let body = json!({ "sessionId": client.session_id() }).to_string();
+            match post_json(port, "/cancel", &body, std::time::Duration::from_secs(5)) {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    app.mark_cancel_requested();
+                    app.message = Some("cancel requested".into());
+                }
+                Ok((status, body)) => {
+                    app.message = Some(format!("cancel failed: {status} {body}"));
+                }
+                Err(e) => {
+                    app.message = Some(format!("cancel failed: {e}"));
+                }
+            }
+            false
+        }
+        InterruptAction::Quit => {
+            app.request_quit();
+            true
+        }
+    }
+}
+
 /// Handles one terminal event; editor keys feed the input view, scroll keys
 /// move the conversation, and control keys act on the app.
 fn handle_terminal_event(
@@ -425,7 +462,7 @@ fn handle_terminal_event(
     }
     match map_event(event) {
         Action::Quit => {
-            app.request_quit();
+            // The loop decides: cancel the running turn first, quit second.
             TermResult::Quit
         }
         Action::Submit => TermResult::Submit,
@@ -455,10 +492,10 @@ fn handle_terminal_event(
         }
         Action::None => {
             // Ctrl+C also arrives as a key event on some terminals; route it
-            // to quit even though the key map classifies it as unbound here.
+            // through the same interrupt path even though the key map
+            // classifies it as unbound here.
             if let TermEvent::Key(key) = event {
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    app.request_quit();
                     return TermResult::Quit;
                 }
             }

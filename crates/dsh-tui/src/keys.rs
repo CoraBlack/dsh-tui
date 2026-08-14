@@ -3,7 +3,8 @@
 //! The mapping is a pure function of the key event so it is unit-testable
 //! without a terminal. Enter submits, Alt+Enter inserts a newline, Up/Down
 //! walk the input history, ^U/^D scroll the conversation, End jumps to the
-//! latest content, ^C quits.
+//! latest content, ^C interrupts: the loop cancels a running turn on the
+//! first press and quits on the second.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
@@ -24,7 +25,7 @@ pub enum Action {
     ScrollDown,
     /// Jump the conversation to the latest content.
     ScrollBottom,
-    /// Quit the application.
+    /// Interrupt: the loop cancels a running turn first, quits second.
     Quit,
     /// The key is not bound.
     None,

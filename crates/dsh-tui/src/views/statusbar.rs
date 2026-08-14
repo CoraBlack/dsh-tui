@@ -72,7 +72,7 @@ fn status_spans(app: &App) -> Vec<Span<'static>> {
         ));
     }
     spans.push(Span::styled(
-        " ^U/^D scroll · ^C quit",
+        " ^U/^D scroll · ^C cancel/quit",
         Style::default().fg(Color::DarkGray),
     ));
     spans
@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn key_hints_are_present() {
         let app = App::new();
-        assert!(bar_text(&app, 80).contains("^C quit"));
+        assert!(bar_text(&app, 80).contains("^C cancel/quit"));
     }
 
     #[test]

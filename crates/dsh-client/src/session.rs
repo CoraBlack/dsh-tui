@@ -18,8 +18,8 @@ use dsh_wire::types::{
     ApprovalAskedEventData, ApprovalDecidedEventData, AssistantChunkEventData,
     AssistantMessageEventData, ContentBlock, InboxSplicedEventData, MessageLite, SessionEvent,
     SessionStatus, SessionTitleEventData, StepEventData, StreamChunk, ToolCallEventData,
-    ToolResultEventData, TuiApprovalRequestEventData, TurnEndEventData, TurnStartEventData,
-    UserMessageEventData,
+    ToolResultEventData, TuiApprovalRequestEventData, TuiBridgeReadyEventData, TurnEndEventData,
+    TurnStartEventData, UserMessageEventData,
 };
 
 /// Bounded raw-event window kept for replay and debugging.
@@ -145,6 +145,9 @@ pub struct SessionState {
     pending_approval_order: Vec<String>,
     /// Decided approval outcomes by request id (log-only audit echo).
     pub approval_decisions: HashMap<String, String>,
+    /// The bridge's loopback port, from the latest `tui/bridge-ready`
+    /// broadcast or `tui/approval-request` event (both carry it).
+    pub bridge_port: Option<u16>,
     /// First malformed known-event payload, if any.
     pub protocol_error: Option<String>,
     /// Bounded raw-event window, oldest first.
@@ -172,6 +175,7 @@ impl SessionState {
             pending_approvals: HashMap::new(),
             pending_approval_order: Vec::new(),
             approval_decisions: HashMap::new(),
+            bridge_port: None,
             protocol_error: None,
             event_window: VecDeque::new(),
             saw_unknown_required: false,
@@ -205,6 +209,7 @@ impl SessionState {
             "agent/inbox/spliced" => self.apply_inbox_spliced(event),
             "session/title" => self.apply_session_title(event),
             "tui/approval-request" => self.apply_tui_approval_request(event),
+            "tui/bridge-ready" => self.apply_tui_bridge_ready(event),
             other => self.apply_unknown(event, other),
         }
     }
@@ -387,6 +392,7 @@ impl SessionState {
             self.record_protocol_error(event);
             return;
         };
+        self.bridge_port = Some(data.port);
         if !self.pending_approvals.contains_key(&data.interaction_id) {
             self.pending_approval_order
                 .push(data.interaction_id.clone());
@@ -401,6 +407,17 @@ impl SessionState {
                 reason: data.reason,
             },
         );
+    }
+
+    /// `tui/bridge-ready` (wrapper `tui-bridge`) broadcasts the bridge's
+    /// loopback port once per created session, so cancel/answer calls can
+    /// reach it before any approval request exists.
+    fn apply_tui_bridge_ready(&mut self, event: &SessionEvent) {
+        let Ok(data) = serde_json::from_value::<TuiBridgeReadyEventData>(event.data.clone()) else {
+            self.record_protocol_error(event);
+            return;
+        };
+        self.bridge_port = Some(data.port);
     }
 
     /// Pending approvals in arrival order.
@@ -712,6 +729,45 @@ mod tests {
             state.approval_decisions.get("a1").map(String::as_str),
             Some("allowed-once")
         );
+    }
+
+    #[test]
+    fn bridge_ready_broadcasts_the_port_and_stays_known_vocabulary() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "tui/bridge-ready",
+            0,
+            json!({"port": 49152, "sessionId": "s1"}),
+        ));
+        assert!(state.reconstruction_ok());
+        assert!(state.protocol_error.is_none());
+        assert_eq!(state.bridge_port, Some(49152));
+    }
+
+    #[test]
+    fn approval_event_records_the_bridge_port() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "tui/approval-request",
+            0,
+            json!({
+                "interactionId": "tui-abc",
+                "port": 49153,
+                "sessionId": "s1",
+                "toolName": "fs",
+                "callId": null,
+                "reason": null
+            }),
+        ));
+        assert_eq!(state.bridge_port, Some(49153));
+    }
+
+    #[test]
+    fn malformed_bridge_ready_records_protocol_error() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event("tui/bridge-ready", 0, json!({"port": "nope"})));
+        assert!(state.protocol_error.is_some());
+        assert_eq!(state.bridge_port, None);
     }
 
     #[test]

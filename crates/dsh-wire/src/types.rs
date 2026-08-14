@@ -456,6 +456,18 @@ pub struct TuiApprovalRequestEventData {
     pub reason: Option<String>,
 }
 
+/// `tui/bridge-ready` event payload (wrapper-owned `tui-bridge` plugin): the
+/// bridge's loopback HTTP port, broadcast once per created session so the TUI
+/// can cancel a turn or answer approvals before any request has been raised.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TuiBridgeReadyEventData {
+    /// The bridge's loopback answer port.
+    pub port: u16,
+    /// The session the port serves.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+}
+
 /// `agent/inbox/spliced` event payload (declaration-merged by `dsh-agent`):
 /// one mutation of the agent's durable pending-message lists. Known to the
 /// fold so the session vocabulary stays complete; not rendered directly.
