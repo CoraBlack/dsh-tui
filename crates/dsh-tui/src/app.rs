@@ -46,8 +46,11 @@ pub struct App {
     /// The session the conversation view shows; the first-known session is
     /// auto-selected. Session switching arrives with the M3 session list.
     pub active_session: Option<String>,
-    /// Transient status line (errors, notices); cleared on next draw.
+    /// Transient status line (errors, notices); auto-expires after
+    /// `MESSAGE_EXPIRE_TICKS` render ticks (see `set_message`).
     pub message: Option<String>,
+    /// Render ticks since the message was set; drives the auto-expiry.
+    message_age_ticks: u32,
     /// Set whenever the renderable state changed; the loop clears it after
     /// each frame.
     pub dirty: bool,
@@ -80,6 +83,7 @@ impl App {
             store: SessionStore::new(),
             active_session: None,
             message: None,
+            message_age_ticks: 0,
             dirty: true,
             cancel_requested: false,
             bridge_port: None,
@@ -118,7 +122,7 @@ impl App {
                             .map(|s| s.last_turn_end_reason.as_deref() == Some("aborted"))
                             .unwrap_or(false)
                     {
-                        self.message = Some("turn cancelled".into());
+                        self.set_message("turn cancelled");
                     }
                 }
             }
@@ -154,6 +158,27 @@ impl App {
     /// Marks the frame as rendered.
     pub fn mark_clean(&mut self) {
         self.dirty = false;
+    }
+
+    /// How long a transient status message stays visible (render ticks;
+    /// ~5s at the 30ms tick).
+    const MESSAGE_EXPIRE_TICKS: u32 = 167;
+
+    /// Sets the transient status message, replacing any previous one and
+    /// restarting its expiry clock.
+    pub fn set_message(&mut self, text: impl Into<String>) {
+        self.message = Some(text.into());
+        self.message_age_ticks = 0;
+        self.dirty = true;
+    }
+
+    /// Called on every render tick: expires the transient message so the
+    /// status bar never keeps a stale notice forever.
+    pub fn tick_message(&mut self) {
+        self.message_age_ticks = self.message_age_ticks.saturating_add(1);
+        if self.message_age_ticks >= Self::MESSAGE_EXPIRE_TICKS {
+            self.message = None;
+        }
     }
 
     /// The active session's pending bridge approvals, in arrival order.
@@ -642,5 +667,20 @@ mod tests {
         app.apply_client_event(session_event_for("old", "turn/end", 1));
         assert_eq!(app.active_session.as_deref(), Some("client-1"));
         assert!(app.dirty);
+    }
+
+    #[test]
+    fn transient_message_expires_after_ticks() {
+        let mut app = App::new();
+        app.set_message("hello");
+        assert_eq!(app.message.as_deref(), Some("hello"));
+        assert!(app.dirty, "set_message marks the frame dirty");
+        app.mark_clean();
+        for _ in 0..(App::MESSAGE_EXPIRE_TICKS - 1) {
+            app.tick_message();
+        }
+        assert_eq!(app.message.as_deref(), Some("hello"), "not yet expired");
+        app.tick_message();
+        assert_eq!(app.message, None, "expired after the threshold");
     }
 }

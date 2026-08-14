@@ -14,15 +14,14 @@ use crossterm::terminal::{
 };
 use dsh_client::{
     answer_approval, answer_question, discover_runtime, get_pending_questions, list_sessions,
-    post_json, read_session_log, ClientError, ClientEvent, HarnessClient, InitOptions,
+    post_json, read_session_log, BridgeError, ClientError, ClientEvent, HarnessClient, InitOptions,
+    SessionLogResponse,
 };
 use dsh_tui::views::{
     ApprovalPanel, CommandHint, ConversationView, InputView, QuestionPanelView, SessionListView,
     StatusBar,
 };
-use dsh_tui::{
-    map_event, parse_command, Action, App, AppState, Command, InterruptAction, LoopEvent,
-};
+use dsh_tui::{map_event, parse_command, Action, App, Command, InterruptAction, LoopEvent};
 use dsh_wire::types::{AssistantMessageEventData, ContentBlock, TurnEndEventData};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
@@ -376,6 +375,12 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     // Poll the bridge for pending ask-user questions every N ticks (~500ms);
     // the ask-user channel is HTTP request-response (no session events).
     let mut question_poll_tick = 0u32;
+    // Async restore: the log fetch + /resume run on a blocking worker so the
+    // UI never freezes for the worst-case 40s; outcomes land on this channel.
+    // The generation counter invalidates in-flight outcomes when the user
+    // starts another restore or presses `n` before one settles.
+    let (restore_tx, mut restore_rx) = mpsc::unbounded_channel::<RestoreOutcome>();
+    let mut restore_generation = 0u64;
 
     let result: Result<(), ClientError> = loop {
         tokio::select! {
@@ -405,76 +410,69 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     TermResult::Restore => {
                         if let Some(port) = app.bridge_port() {
                             if let Some(selected) = session_list.selected_session() {
-                                match read_session_log(
-                                    port,
-                                    &selected.id,
-                                    std::time::Duration::from_secs(10),
-                                ) {
-                                    Ok(log) => {
-                                        app.restore_session_log(&selected.id, &log.events);
-                                        // Resume the session on the runtime:
-                                        // without this the SDK server would
-                                        // create a NEW session for the next
-                                        // prompt and the reply would never
-                                        // appear in this conversation. The
-                                        // resumed agent needs the same
-                                        // provider/model route as fresh
-                                        // sessions — an empty route makes
-                                        // the agent-loop reject the turn
-                                        // with "has no provider/model".
-                                        let mut resume_body = json!({
-                                            "sessionId": selected.id,
-                                            "provider": args.provider,
-                                            "model": args.model,
-                                        });
-                                        if let Some(max_tokens) = args.max_tokens {
-                                            resume_body["maxTokens"] = json!(max_tokens);
-                                        }
-                                        let body = resume_body.to_string();
-                                        match post_json(
-                                            port,
-                                            "/resume",
-                                            &body,
-                                            std::time::Duration::from_secs(30),
-                                        ) {
-                                            // 200: loaded from persistence;
-                                            // 409: already live.
-                                            Ok((status, _))
-                                                if status == 200 || status == 409 =>
-                                            {
-                                                app.set_resumed_session(&selected.id);
-                                                app.message = Some(format!(
-                                                    "restored {}",
-                                                    selected.id
-                                                ));
-                                            }
-                                            Ok((status, body)) => {
-                                                app.message = Some(format!(
-                                                    "restore failed: {status} {body}"
-                                                ));
-                                            }
-                                            Err(e) => {
-                                                app.message = Some(format!(
-                                                    "restore failed: {e}"
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        app.message = Some(format!("restore failed: {e}"));
-                                    }
-                                }
+                                let session_id = selected.id.clone();
                                 app.close_session_list();
+                                app.set_message(format!("restoring {session_id}…"));
+                                // The fetch + resume can take up to 40s; run
+                                // them on a blocking worker so the UI stays
+                                // interactive and Ctrl+C still works.
+                                restore_generation = restore_generation.wrapping_add(1);
+                                let generation = restore_generation;
+                                let tx = restore_tx.clone();
+                                let provider = args.provider.clone();
+                                let model = args.model.clone();
+                                let max_tokens = args.max_tokens;
+                                tokio::task::spawn_blocking(move || {
+                                    let log = read_session_log(
+                                        port,
+                                        &session_id,
+                                        std::time::Duration::from_secs(10),
+                                    );
+                                    // Resume only when the history arrived;
+                                    // the resumed agent needs the same
+                                    // provider/model route as fresh sessions —
+                                    // an empty route makes the agent-loop
+                                    // reject the turn ("has no provider/model").
+                                    let resume_status: Option<
+                                        Result<(u16, String), BridgeError>,
+                                    > = match &log {
+                                        Ok(_) => {
+                                            let mut resume_body = json!({
+                                                "sessionId": session_id,
+                                                "provider": provider,
+                                                "model": model,
+                                            });
+                                            if let Some(max_tokens) = max_tokens {
+                                                resume_body["maxTokens"] = json!(max_tokens);
+                                            }
+                                            Some(post_json(
+                                                port,
+                                                "/resume",
+                                                &resume_body.to_string(),
+                                                std::time::Duration::from_secs(30),
+                                            ))
+                                        }
+                                        Err(_) => None,
+                                    };
+                                    let _ = tx.send(RestoreOutcome {
+                                        session_id,
+                                        generation,
+                                        log,
+                                        resume_status,
+                                    });
+                                });
                             }
                         }
                     }
                     TermResult::NewSession => {
                         app.close_session_list();
                         // Drop the restored view and resume routing: the next
-                        // prompt activates the SDK client's own session.
+                        // prompt activates the SDK client's own session. Any
+                        // restore still in flight is now stale.
+                        restore_generation = restore_generation.wrapping_add(1);
                         app.start_fresh_session();
                         conversation.reset();
-                        app.message = Some("type a prompt to start a new session".into());
+                        app.set_message("type a prompt to start a new session");
                     }
                     TermResult::QuestionMove { dq, do_ } => {
                         question_panel.move_cursor(dq, do_);
@@ -529,6 +527,7 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
             }
             _ = ticker.tick() => {
                 app.dirty = true;
+                app.tick_message();
                 // ~500ms cadence: 30ms tick * 17.
                 question_poll_tick = question_poll_tick.wrapping_add(1);
                 if question_poll_tick.is_multiple_of(17) {
@@ -540,13 +539,47 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
                     break Ok(());
                 }
             }
+            Some(outcome) = restore_rx.recv() => {
+                // A newer restore or a fresh session invalidates this one.
+                if outcome.generation == restore_generation {
+                    match outcome.log {
+                        Ok(log) => {
+                            app.restore_session_log(&outcome.session_id, &log.events);
+                            match outcome.resume_status {
+                                // 200: loaded from persistence; 409: already
+                                // live.
+                                Some(Ok((status, _))) if status == 200 || status == 409 => {
+                                    app.set_resumed_session(&outcome.session_id);
+                                    app.message =
+                                        Some(format!("restored {}", outcome.session_id));
+                                }
+                                Some(Ok((status, body))) => {
+                                    app.message =
+                                        Some(format!("restore failed: {status} {body}"));
+                                }
+                                Some(Err(e)) => {
+                                    app.set_message(format!("restore failed: {e}"));
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(e) => {
+                            app.set_message(format!("restore failed: {e}"));
+                        }
+                    }
+                }
+            }
         }
-        // A Submit key sends the input buffer only while the app is ready.
-        if submit_requested && app.state == AppState::Ready {
+        // A Submit key sends the input buffer immediately: the runtime
+        // queues it safely while a turn is running (SDK `followup` and the
+        // bridge `/prompt` both splice into the next turn), so there is no
+        // Ready gate. A latched Enter that fired later would surprise the
+        // user — possibly into a different session.
+        if submit_requested {
+            submit_requested = false;
             if let Some(text) = input.submit() {
                 handle_submit(&text, &mut app, &mut client).await?;
             }
-            submit_requested = false;
         }
         if app.dirty {
             let active = app.active_state();
@@ -663,6 +696,18 @@ enum TermResult {
     Continue,
 }
 
+/// One async restore's outcome, delivered to the main loop from a blocking
+/// worker: the fetched log plus the `/resume` status (absent when the log
+/// fetch failed, in which case resuming was skipped). The generation guards
+/// against a stale outcome yanking the view after the user started a fresh
+/// session or another restore.
+struct RestoreOutcome {
+    session_id: String,
+    generation: u64,
+    log: Result<SessionLogResponse, BridgeError>,
+    resume_status: Option<Result<(u16, String), BridgeError>>,
+}
+
 /// Refreshes the session list from the bridge and opens the overlay. If the
 /// bridge port is not known yet (slow child startup), rediscover it first.
 fn refresh_session_list(
@@ -676,8 +721,8 @@ fn refresh_session_list(
         }
     }
     let Some(port) = app.bridge_port() else {
-        app.message = Some(
-            "no bridge: session list unavailable (run with --config configs/tui.cordis.yml)".into(),
+        app.set_message(
+            "no bridge: session list unavailable (run with --config configs/tui.cordis.yml)",
         );
         return;
     };
@@ -693,7 +738,7 @@ fn refresh_session_list(
             }
         }
         Err(e) => {
-            app.message = Some(format!("session list failed: {e}"));
+            app.set_message(format!("session list failed: {e}"));
         }
     }
 }
@@ -739,10 +784,10 @@ fn submit_question_answer(app: &mut App, question_panel: &mut QuestionPanelView)
     ) {
         Ok(()) => {
             question_panel.set_pending(None);
-            app.message = Some("question answered".into());
+            app.set_message("question answered");
         }
         Err(e) => {
-            app.message = Some(format!("question answer failed: {e}"));
+            app.set_message(format!("question answer failed: {e}"));
         }
     }
 }
@@ -752,7 +797,7 @@ fn submit_question_answer(app: &mut App, question_panel: &mut QuestionPanelView)
 /// from the approval event (the event carries no wrapper fields).
 fn answer_pending_approval(app: &mut App, allow: bool) {
     let Some(port) = app.bridge_port() else {
-        app.message = Some("no bridge: cannot answer approval".into());
+        app.set_message("no bridge: cannot answer approval");
         return;
     };
     if let Some(first) = app.active_approvals().into_iter().next() {
@@ -765,10 +810,10 @@ fn answer_pending_approval(app: &mut App, allow: bool) {
         ) {
             Ok(()) => {
                 app.take_approval(&interaction_id);
-                app.message = Some("approval answered".into());
+                app.set_message("approval answered");
             }
             Err(e) => {
-                app.message = Some(format!("approval answer failed: {e}"));
+                app.set_message(format!("approval answer failed: {e}"));
             }
         }
     }
@@ -785,13 +830,13 @@ fn interrupt_or_quit(app: &mut App, client: &HarnessClient) -> bool {
             match post_json(port, "/cancel", &body, std::time::Duration::from_secs(5)) {
                 Ok((status, _)) if (200..300).contains(&status) => {
                     app.mark_cancel_requested();
-                    app.message = Some("cancel requested".into());
+                    app.set_message("cancel requested");
                 }
                 Ok((status, body)) => {
-                    app.message = Some(format!("cancel failed: {status} {body}"));
+                    app.set_message(format!("cancel failed: {status} {body}"));
                 }
                 Err(e) => {
-                    app.message = Some(format!("cancel failed: {e}"));
+                    app.set_message(format!("cancel failed: {e}"));
                 }
             }
             false
@@ -812,7 +857,7 @@ async fn handle_submit(
 ) -> Result<(), ClientError> {
     match parse_command(text) {
         Some(Command::Help) => {
-            app.message = Some("/help /quit /policy ask|never".into());
+            app.set_message("/help /quit /policy ask|never");
         }
         Some(Command::Quit) => {
             app.request_quit();
@@ -820,7 +865,7 @@ async fn handle_submit(
         Some(Command::Policy { policy }) => {
             let policy_label = policy.clone();
             let Some(port) = app.bridge_port() else {
-                app.message = Some("no bridge: /policy unavailable".into());
+                app.set_message("no bridge: /policy unavailable");
                 return Ok(());
             };
             let body = json!({
@@ -830,18 +875,18 @@ async fn handle_submit(
             .to_string();
             match post_json(port, "/policy", &body, std::time::Duration::from_secs(5)) {
                 Ok((status, _)) if (200..300).contains(&status) => {
-                    app.message = Some(format!("policy set to {policy_label}"));
+                    app.set_message(format!("policy set to {policy_label}"));
                 }
                 Ok((status, body)) => {
-                    app.message = Some(format!("policy failed: {status} {body}"));
+                    app.set_message(format!("policy failed: {status} {body}"));
                 }
                 Err(e) => {
-                    app.message = Some(format!("policy failed: {e}"));
+                    app.set_message(format!("policy failed: {e}"));
                 }
             }
         }
         None if text.starts_with('/') => {
-            app.message = Some(format!("unknown command: {text} (try /help)"));
+            app.set_message(format!("unknown command: {text} (try /help)"));
         }
         None => {
             if app.resumed_session.is_some() {
@@ -849,7 +894,7 @@ async fn handle_submit(
                 // land on the resumed live agent (the SDK server does not
                 // know the session id).
                 let Some(port) = app.bridge_port() else {
-                    app.message = Some("no bridge: cannot prompt restored session".into());
+                    app.set_message("no bridge: cannot prompt restored session");
                     return Ok(());
                 };
                 let body = json!({
@@ -859,13 +904,13 @@ async fn handle_submit(
                 .to_string();
                 match post_json(port, "/prompt", &body, std::time::Duration::from_secs(10)) {
                     Ok((status, _)) if (200..300).contains(&status) => {
-                        app.message = Some("queued".into());
+                        app.set_message("queued");
                     }
                     Ok((status, body)) => {
-                        app.message = Some(format!("prompt failed: {status} {body}"));
+                        app.set_message(format!("prompt failed: {status} {body}"));
                     }
                     Err(e) => {
-                        app.message = Some(format!("prompt failed: {e}"));
+                        app.set_message(format!("prompt failed: {e}"));
                     }
                 }
             } else {
@@ -874,7 +919,7 @@ async fn handle_submit(
                 // fresh reply would otherwise land on an invisible session.
                 app.activate_session(client.session_id());
                 client.prompt(text).await?;
-                app.message = Some("queued".into());
+                app.set_message("queued");
             }
         }
     }
