@@ -308,9 +308,17 @@ impl SessionState {
         };
         let result_text = data.message.text();
         let error = data.error.map(|e| (e.name, e.code));
-        if let Some(call) = self.tool_calls.get_mut(&data.message.id) {
-            call.result_text = Some(result_text);
-            call.result_error = error;
+        // The tool/result message id is the RESULT message's own id; the tool
+        // call id lives on the nested tool-result block.
+        let call_id = data.message.content.iter().find_map(|block| match block {
+            ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+            _ => None,
+        });
+        if let Some(call_id) = call_id {
+            if let Some(call) = self.tool_calls.get_mut(&call_id) {
+                call.result_text = Some(result_text);
+                call.result_error = error;
+            }
         }
     }
 
@@ -725,6 +733,30 @@ mod tests {
         );
         assert!(state.protocol_error.is_none());
         assert_eq!(state.session_title.as_deref(), Some("ping"));
+    }
+
+    #[test]
+    fn tool_result_matches_call_by_nested_block_id() {
+        let mut state = SessionState::new("s1".into());
+        state.apply(&event(
+            "tool/call",
+            0,
+            json!({"turn": 1, "step": 1, "callId": "call-9", "name": "ask_user_question", "arguments": "{}"}),
+        ));
+        state.apply(&event(
+            "tool/result",
+            1,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "msg-1", "role": "tool",
+                "content": [{"type": "tool-result", "toolCallId": "call-9",
+                    "content": [{"type": "text", "text": "answers delivered"}]}],
+                "source": {"kind": "tool", "toolName": "ask_user_question"}
+            }}),
+        ));
+        let call = state.tool_calls.get("call-9").expect("tool call kept");
+        assert_eq!(call.name, "ask_user_question");
+        assert_eq!(call.result_text.as_deref(), Some("answers delivered"));
+        assert!(state.reconstruction_ok());
     }
 
     #[test]
