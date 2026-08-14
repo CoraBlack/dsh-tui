@@ -97,7 +97,6 @@ pub fn answer_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
     use std::net::TcpListener;
 
     fn scripted_server(response: &'static [u8]) -> (u16, std::sync::mpsc::Receiver<String>) {
