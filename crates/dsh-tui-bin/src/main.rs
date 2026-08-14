@@ -835,8 +835,8 @@ fn handle_terminal_event(
             TermResult::Continue
         }
         Action::None => {
-            // Mouse wheel scrolls the conversation (click-to-expand cards is
-            // out of scope for the optional mouse pass).
+            // Mouse: wheel scrolls the conversation; a left click on a tool
+            // card's summary line toggles it open/closed.
             if let TermEvent::Mouse(mouse) = event {
                 match mouse.kind {
                     crossterm::event::MouseEventKind::ScrollUp => {
@@ -845,6 +845,22 @@ fn handle_terminal_event(
                     }
                     crossterm::event::MouseEventKind::ScrollDown => {
                         conversation.scroll_down(3);
+                        return TermResult::Continue;
+                    }
+                    crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                        // The conversation pane starts at the top of the
+                        // screen, so the pane-relative row equals the global
+                        // row. Ignore clicks while an overlay or panel owns
+                        // the terminal.
+                        if !app.session_list_open
+                            && question_panel.pending.is_none()
+                            && app.active_approvals().is_empty()
+                        {
+                            if let Some(call_id) = conversation.card_at(mouse.row) {
+                                conversation.toggle_tool(&call_id);
+                                app.dirty = true;
+                            }
+                        }
                         return TermResult::Continue;
                     }
                     _ => {}

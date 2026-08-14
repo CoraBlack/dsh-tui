@@ -5,7 +5,7 @@
 //! itself a pure fold of the durable event stream — what the user sees can be
 //! reconstructed from the session log.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -23,6 +23,14 @@ const ASSISTANT_TAG: &str = "●";
 const USER_TAG: &str = "❯";
 const TOOL_TAG: &str = "🔧";
 
+/// One timeline block in render order: a message or a tool card.
+struct TimelineBlock {
+    seq: u64,
+    /// Set for tool cards; used for click-to-expand hit testing.
+    call_id: Option<String>,
+    lines: Vec<Line<'static>>,
+}
+
 /// The conversation pane: renders `SessionState` into an area.
 #[derive(Debug, Clone, Default)]
 pub struct ConversationView {
@@ -32,53 +40,64 @@ pub struct ConversationView {
     expanded_tools: HashSet<String>,
     /// Message ids whose reasoning is expanded (Tab toggles).
     expanded_reasoning: HashSet<String>,
+    /// Screen rows (relative to the pane) of tool-card summary lines, for
+    /// click-to-expand. Rebuilt on every render.
+    card_rows: HashMap<u16, String>,
 }
 
 impl ConversationView {
-    /// Builds the full (unwrapped) line list for one session's fold state,
+    /// Builds the (unwrapped) timeline blocks for one session's fold state,
     /// honoring the expanded-tool-card set. Messages and completed tool
     /// cards are interleaved by event seq, so a card appears right after
     /// the assistant message that requested the call.
-    fn conversation_lines(
+    fn timeline_blocks(
         &self,
         state: &SessionState,
         theme: &crate::theme::ThemeCtx,
-    ) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
+    ) -> Vec<TimelineBlock> {
         if state.messages.is_empty() && state.streaming.is_none() && state.tool_calls.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "no conversation yet — type a prompt and press Enter",
-                Style::default().fg(theme.color(crate::theme::Role::Dim)),
-            )));
-            return lines;
+            return vec![TimelineBlock {
+                seq: 0,
+                call_id: None,
+                lines: vec![Line::from(Span::styled(
+                    "no conversation yet — type a prompt and press Enter",
+                    Style::default().fg(theme.color(crate::theme::Role::Dim)),
+                ))],
+            }];
         }
-        // (seq, rendered lines) timeline: messages at their commit seq, tool
-        // cards at their tool/call seq, then flattened in order.
-        let mut timeline: Vec<(u64, Vec<Line<'static>>)> = state
+        let mut timeline: Vec<TimelineBlock> = state
             .messages
             .iter()
-            .map(|message| (message.seq, self.message_lines(message, theme)))
+            .map(|message| TimelineBlock {
+                seq: message.seq,
+                call_id: None,
+                lines: self.message_lines(message, theme),
+            })
             .collect();
         timeline.extend(
             state
                 .tool_calls
                 .values()
                 .filter(|call| call.result_text.is_some())
-                .map(|call| {
-                    (
-                        call.seq,
-                        tool_card_lines(call, self.expanded_tools.contains(&call.call_id), theme),
-                    )
+                .map(|call| TimelineBlock {
+                    seq: call.seq,
+                    call_id: Some(call.call_id.clone()),
+                    lines: tool_card_lines(
+                        call,
+                        self.expanded_tools.contains(&call.call_id),
+                        theme,
+                    ),
                 }),
         );
-        timeline.sort_by_key(|(seq, _)| *seq);
-        for (_, block) in timeline {
-            lines.extend(block);
-        }
+        timeline.sort_by_key(|block| block.seq);
         if let Some(stream) = &state.streaming {
-            lines.extend(streaming_lines(stream, theme));
+            timeline.push(TimelineBlock {
+                seq: u64::MAX,
+                call_id: None,
+                lines: streaming_lines(stream, theme),
+            });
         }
-        lines
+        timeline
     }
 
     pub fn new() -> Self {
@@ -105,6 +124,11 @@ impl ConversationView {
         if !self.expanded_tools.remove(call_id) {
             self.expanded_tools.insert(call_id.to_string());
         }
+    }
+
+    /// The tool card whose summary line is at `row` (pane-relative), if any.
+    pub fn card_at(&self, row: u16) -> Option<String> {
+        self.card_rows.get(&row).cloned()
     }
 
     /// Toggles the latest assistant message's reasoning between a one-line
@@ -140,13 +164,37 @@ impl ConversationView {
             Paragraph::new(placeholder).render(area, buf);
             return 1;
         };
-        let lines = self.conversation_lines(state, theme);
+        let blocks = self.timeline_blocks(state, theme);
+        let lines: Vec<Line<'static>> = blocks
+            .iter()
+            .flat_map(|block| block.lines.iter().cloned())
+            .collect();
         let total = wrapped_line_count(&lines, area.width);
 
         // scroll_offset counts lines from the latest content; the paragraph
         // scrolls from the top, so the offset is inverted and clamped.
         let scroll =
             (total.saturating_sub(area.height as usize)).saturating_sub(self.scroll_offset);
+        // Record the pane-relative screen row of every tool-card summary
+        // line (the block's first line) for click-to-expand.
+        self.card_rows.clear();
+        {
+            let mut content_row = 0usize;
+            for block in &blocks {
+                if let Some(call_id) = &block.call_id {
+                    let summary = &block.lines[0];
+                    let summary_rows =
+                        wrapped_line_count(std::slice::from_ref(summary), area.width);
+                    for offset in 0..summary_rows {
+                        let screen_row = content_row as i64 + offset as i64 - scroll as i64;
+                        if (0..area.height as i64).contains(&screen_row) {
+                            self.card_rows.insert(screen_row as u16, call_id.clone());
+                        }
+                    }
+                }
+                content_row += wrapped_line_count(&block.lines, area.width);
+            }
+        }
         let paragraph = Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll as u16, 0))
@@ -556,6 +604,86 @@ mod tests {
             assistant_pos < card_pos && card_pos < user2_pos,
             "card must sit between assistant and the next user message: {joined:?}"
         );
+    }
+
+    #[test]
+    fn card_at_hits_the_summary_row_and_respects_scroll() {
+        // user(0) -> assistant(2) -> tool c1(3..4) -> user2(5); two cards to
+        // force scrolling: c1 near the bottom, c2 further down.
+        let mut state = SessionState::new("s1".into());
+        apply(
+            &mut state,
+            "user/message",
+            0,
+            json!({
+                "id": "u1", "role": "user",
+                "content": [{"type": "text", "text": "run"}],
+                "source": {"kind": "user"}
+            }),
+        );
+        apply(
+            &mut state,
+            "assistant/message",
+            1,
+            json!({"turn": 1, "step": 1, "message": {
+                "id": "a1", "role": "assistant",
+                "content": [{"type": "text", "text": "two calls"}],
+                "source": {"kind": "model", "provider": "p", "model": "m"}
+            }}),
+        );
+        for (call_id, seq_call, seq_result) in [("c1", 2u64, 3u64), ("c2", 4u64, 5u64)] {
+            apply(
+                &mut state,
+                "tool/call",
+                seq_call,
+                json!({"turn": 1, "step": 1, "callId": call_id, "name": "bash", "arguments": "{}"}),
+            );
+            apply(
+                &mut state,
+                "tool/result",
+                seq_result,
+                json!({"turn": 1, "step": 1, "message": {
+                    "id": format!("tr-{call_id}"), "role": "tool",
+                    "content": [{"type": "tool-result", "toolCallId": call_id,
+                        "content": [{"type": "text", "text": format!("out-{call_id}")}]}],
+                    "source": {"kind": "tool", "toolName": "bash"}
+                }}),
+            );
+        }
+
+        let backend = TestBackend::new(80, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut view = ConversationView::new();
+        let theme = theme();
+        terminal
+            .draw(|frame| {
+                view.render(Some(&state), &theme, frame.area(), frame.buffer_mut());
+            })
+            .unwrap();
+        // Only c2's summary is visible (c1 scrolled above); its row must
+        // resolve, and a row outside any card must not.
+        let rendered = buffer_lines(&terminal.backend().buffer().clone()).join("\n");
+        let c2_row = rendered
+            .lines()
+            .position(|line| line.contains("out-c2"))
+            .expect("c2 summary visible") as u16;
+        assert_eq!(view.card_at(c2_row).as_deref(), Some("c2"));
+        assert_eq!(view.card_at(0), None, "top rows are not cards");
+
+        // Expanding c2 shifts its summary row down by one (the args line);
+        // hit-testing tracks the new position.
+        view.toggle_tool("c2");
+        terminal
+            .draw(|frame| {
+                view.render(Some(&state), &theme, frame.area(), frame.buffer_mut());
+            })
+            .unwrap();
+        let rendered = buffer_lines(&terminal.backend().buffer().clone()).join("\n");
+        let c2_row = rendered
+            .lines()
+            .position(|line| line.contains("out-c2"))
+            .expect("c2 summary still visible") as u16;
+        assert_eq!(view.card_at(c2_row).as_deref(), Some("c2"));
     }
 
     #[test]
