@@ -101,11 +101,6 @@ fn parse_args() -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_max_level(tracing::Level::INFO)
-        .init();
-
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) if e == "__HELP__" => {
@@ -118,6 +113,8 @@ async fn main() -> ExitCode {
         }
     };
 
+    init_tracing(args.headless);
+
     let result = if args.headless {
         run_headless(args).await
     } else {
@@ -128,6 +125,26 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Headless mode logs to stderr (the terminal is free); TUI mode logs to
+/// `.logs/tui.log` so tracing output can never corrupt the alternate screen.
+fn init_tracing(headless: bool) {
+    let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO);
+    if headless {
+        subscriber.with_writer(std::io::stderr).init();
+        return;
+    }
+    std::fs::create_dir_all(".logs").expect("create .logs directory");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(".logs/tui.log")
+        .expect("open .logs/tui.log");
+    subscriber
+        .with_writer(move || file.try_clone().expect("clone .logs/tui.log handle"))
+        .init();
 }
 
 fn build_client_spec(args: &Args) -> Result<dsh_client::RuntimeSpec, ClientError> {

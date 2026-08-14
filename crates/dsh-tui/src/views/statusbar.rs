@@ -46,7 +46,7 @@ fn status_spans(app: &App) -> Vec<Span<'static>> {
                 }
                 if let Some(error) = &state.protocol_error {
                     spans.push(Span::styled(
-                        format!(" ⚠ {error} "),
+                        format!(" ⚠ {} ", truncate(error, 40)),
                         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                     ));
                 }
@@ -67,7 +67,7 @@ fn status_spans(app: &App) -> Vec<Span<'static>> {
     }
     if let Some(message) = &app.message {
         spans.push(Span::styled(
-            format!(" {message} "),
+            format!(" {} ", truncate(message, 40)),
             Style::default().fg(Color::Yellow),
         ));
     }
@@ -85,6 +85,17 @@ fn state_label(state: AppState) -> &'static str {
         AppState::Running => "running",
         AppState::Quitting => "quitting",
     }
+}
+
+/// Truncates `text` to at most `max` characters (unicode-safe), appending an
+/// ellipsis when it was cut — the status bar is one line and must never
+/// overflow into the neighboring panes.
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{head}…")
 }
 
 #[cfg(test)]
@@ -173,5 +184,31 @@ mod tests {
     fn key_hints_are_present() {
         let app = App::new();
         assert!(bar_text(&app, 80).contains("^C quit"));
+    }
+
+    #[test]
+    fn long_messages_and_errors_are_truncated() {
+        let mut app = App::new();
+        app.apply_client_event(event_notification("turn/start", 0));
+        app.message = Some("x".repeat(200));
+        let text = bar_text(&app, 80);
+        assert!(
+            text.contains('…'),
+            "long message must be truncated with an ellipsis: {text:?}"
+        );
+        assert!(
+            text.len() < 160,
+            "truncated bar must stay bounded: {} chars",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn truncate_keeps_short_text_and_cuts_long_unicode() {
+        assert_eq!(truncate("short", 40), "short");
+        let long = "你好".repeat(100);
+        let cut = truncate(&long, 10);
+        assert!(cut.ends_with('…'));
+        assert!(cut.chars().count() <= 10);
     }
 }
