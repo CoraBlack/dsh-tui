@@ -43,6 +43,22 @@
     root: !!js process.env.DSH_SESSION_ROOT ?? './.sessions'
     compression: !!js "process.env.DSH_SNAPSHOT === undefined ? 'zstd' : 'none'"
 
+# Deterministic fallback titles (no LLM provider) — the session list needs a
+# human-readable label per session.
+- id: session-title
+  name: '../vender/deepseek-harness/packages/session/session-title/lib/index.js'
+  config:
+    fallbackMaxWords: 12
+    fallbackMaxBytes: 96
+    maxTitleBytes: 160
+
+# Unified session-query service over SQLite FTS5: list/read sessions across
+# live + persisted state for the TUI session list (T6).
+- id: session-query-sqlite
+  name: '../vender/deepseek-harness/packages/session-query/session-query-sqlite/lib/index.js'
+  config:
+    path: !!js "process.env.DSH_SESSION_QUERY_PATH ?? (process.env.DSH_SESSION_ROOT ?? './.sessions') + '/query.sqlite'"
+
 - id: session-checkpoints
   name: '../vender/deepseek-harness/packages/session/session-checkpoint-policy/lib/index.js'
 
