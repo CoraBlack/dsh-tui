@@ -17,8 +17,9 @@ pub mod session;
 pub mod session_store;
 
 pub use bridge::{
-    answer_approval, get_json, list_sessions, post_json, read_session_log, BridgeError,
-    SessionListResponse, SessionLogResponse, SessionSummary,
+    answer_approval, answer_question, get_json, get_pending_questions, list_sessions, post_json,
+    read_session_log, BridgeError, PendingQuestion, PendingQuestionsResponse, QuestionItem,
+    QuestionOption, SessionListResponse, SessionLogResponse, SessionSummary,
 };
 pub use client::{ClientEvent, HarnessClient, InitOptions};
 pub use error::ClientError;

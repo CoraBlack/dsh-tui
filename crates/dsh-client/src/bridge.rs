@@ -203,6 +203,87 @@ fn urlencode(input: &str) -> String {
     out
 }
 
+/// One selectable answer option in a user question.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// One question awaiting the human's answer.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuestionItem {
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default, rename = "multiSelect")]
+    pub multi_select: bool,
+}
+
+/// One pending ask-user interaction, keyed by the bridge's `askId`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PendingQuestion {
+    #[serde(rename = "askId")]
+    pub ask_id: String,
+    pub questions: Vec<QuestionItem>,
+}
+
+/// `GET /questions` response envelope.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PendingQuestionsResponse {
+    pub pending: Vec<PendingQuestion>,
+}
+
+/// Polls the bridge for pending user questions.
+pub fn get_pending_questions(
+    port: u16,
+    timeout: Duration,
+) -> Result<PendingQuestionsResponse, BridgeError> {
+    let (status, body) = get_json(port, "/questions", timeout)?;
+    if !(200..300).contains(&status) {
+        return Err(BridgeError::Http { status, body });
+    }
+    serde_json::from_str(&body).map_err(|e| BridgeError::Malformed(e.to_string()))
+}
+
+/// Answers one pending user question; `selected` are the chosen option
+/// labels, `custom` optional free text.
+pub fn answer_question(
+    port: u16,
+    ask_id: &str,
+    answers: &[(String, Vec<String>, Option<String>)],
+    timeout: Duration,
+) -> Result<(), BridgeError> {
+    let body = json!({
+        "askId": ask_id,
+        "answers": answers.iter().map(|(id, selected, custom)| {
+            let mut entry = serde_json::Map::new();
+            entry.insert("id".into(), json!(id));
+            entry.insert("selected".into(), json!(selected));
+            if let Some(text) = custom {
+                entry.insert("custom".into(), json!(text));
+            }
+            serde_json::Value::Object(entry)
+        }).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let (status, response_body) = post_json(port, "/answer-question", &body, timeout)?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(BridgeError::Http {
+            status,
+            body: response_body,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +438,64 @@ mod tests {
         let (status, body) = get_json(port, "/sessions", Duration::from_secs(5)).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, "hello world");
+    }
+
+    #[test]
+    fn get_pending_questions_parses_the_envelope() {
+        let body = br#"{"pending":[{"askId":"tui-q-1","questions":[{"id":"q1","question":"Which?","options":[{"label":"a"},{"label":"b"}],"multiSelect":true}]}]}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let mut raw = response.into_bytes();
+        raw.extend_from_slice(body);
+        let (port, _rx) = scripted_server(Box::leak(raw.into_boxed_slice()));
+        let parsed = get_pending_questions(port, Duration::from_secs(5)).unwrap();
+        assert_eq!(parsed.pending.len(), 1);
+        let q = &parsed.pending[0];
+        assert_eq!(q.ask_id, "tui-q-1");
+        assert_eq!(q.questions[0].id, "q1");
+        assert_eq!(q.questions[0].options.len(), 2);
+        assert!(q.questions[0].multi_select);
+    }
+
+    #[test]
+    fn answer_question_posts_answers_and_checks_status() {
+        let body = br#"{"askId":"tui-q-1","answers":[{"id":"q1","selected":["b"],"custom":"x"}]}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let mut raw = response.into_bytes();
+        raw.extend_from_slice(body);
+        let (port, rx) = scripted_server(Box::leak(raw.into_boxed_slice()));
+        answer_question(
+            port,
+            "tui-q-1",
+            &[("q1".into(), vec!["b".into()], Some("x".into()))],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            request.contains("POST /answer-question HTTP/1.1"),
+            "{request:?}"
+        );
+        assert!(request.contains(r#""askId":"tui-q-1""#), "{request:?}");
+    }
+
+    #[test]
+    fn answer_question_surfaces_non_2xx() {
+        let (port, _rx) = scripted_server(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 16\r\n\r\nunknown question",
+        );
+        let err = answer_question(
+            port,
+            "ghost",
+            &[("q1".into(), vec![], None)],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        match err {
+            BridgeError::Http { status, body } => {
+                assert_eq!(status, 404);
+                assert_eq!(body, "unknown question");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
