@@ -206,6 +206,16 @@ impl App {
         self.dirty = true;
     }
 
+    /// Switches the active session by id; returns false when unknown.
+    pub fn switch_session(&mut self, session_id: &str) -> bool {
+        if self.store.get(session_id).is_none() {
+            return false;
+        }
+        self.active_session = Some(session_id.to_string());
+        self.dirty = true;
+        true
+    }
+
     /// Marks a user cancel as posted for the in-flight turn.
     pub fn mark_cancel_requested(&mut self) {
         self.cancel_requested = true;
@@ -486,5 +496,47 @@ mod tests {
         app.apply_client_event(turn_end(1, json!({"kind": "completed"})));
         assert!(!app.cancel_requested);
         assert_eq!(app.message, None, "normal completion is not a cancel note");
+    }
+
+    fn session_event_for(session_id: &str, kind: &str, seq: u64) -> ClientEvent {
+        ClientEvent::SessionEvent(SessionEventNotification {
+            session_id: session_id.into(),
+            event: serde_json::from_value(json!({
+                "type": kind, "seq": seq, "time": seq,
+                "data": json!({"turn": 1, "reason": {"kind": "completed"}})
+            }))
+            .unwrap(),
+        })
+    }
+
+    #[test]
+    fn switch_session_switches_active_and_rejects_unknown() {
+        let mut app = App::new();
+        app.apply_client_event(session_event_for("s1", "turn/start", 0));
+        app.apply_client_event(session_event_for("s2", "turn/start", 0));
+        assert_eq!(app.active_session.as_deref(), Some("s1"), "first wins");
+        assert!(app.switch_session("s2"));
+        assert_eq!(app.active_session.as_deref(), Some("s2"));
+        assert!(!app.switch_session("ghost"), "unknown id rejected");
+        assert_eq!(app.active_session.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn restore_session_log_activates_the_restored_session() {
+        let mut app = App::new();
+        app.apply_client_event(session_event_for("s1", "turn/start", 0));
+        let events = [serde_json::from_value(json!({
+            "type": "user/message", "seq": 0, "time": 1,
+            "data": {"id": "u1", "role": "user",
+                "content": [{"type": "text", "text": "old"}],
+                "source": {"kind": "user"}}
+        }))
+        .unwrap()];
+        app.restore_session_log("old", &events);
+        assert_eq!(app.active_session.as_deref(), Some("old"));
+        let state = app.active_state().expect("restored state");
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].text, "old");
+        assert!(state.reconstruction_ok());
     }
 }
