@@ -18,6 +18,7 @@ pub use commands::{parse_command, suggest, Command, COMMAND_LINES};
 pub use keys::{map_event, map_key, Action};
 pub use sanitize::sanitize;
 pub use theme::{resolve, Role, ThemeCtx, ThemeMode};
+pub use views::{KeyPromptAction, KeyPromptView};
 
 pub const NAME: &str = "dsh-tui";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

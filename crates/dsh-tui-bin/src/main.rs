@@ -262,6 +262,11 @@ fn discover_bridge_port(
 /// One-shot mode: prompt once and print the final assistant text.
 async fn run_headless(args: Args) -> Result<(), ClientError> {
     ensure_dsh_plugin_links();
+    if api_key_from_env().is_none() {
+        return Err(ClientError::Handshake(
+            "DEEPSEEK_API_KEY is not set (headless mode cannot prompt for it)".into(),
+        ));
+    }
     let spec = build_client_spec(&args)?;
     let mut client = HarnessClient::spawn(spec, &[], init_options(&args)).await?;
     tracing::info!(
@@ -363,9 +368,9 @@ async fn run_headless(args: Args) -> Result<(), ClientError> {
 async fn run_tui(args: Args) -> Result<(), ClientError> {
     ensure_dsh_plugin_links();
     let spec = build_client_spec(&args)?;
-    let mut client = HarnessClient::spawn(spec, &[], init_options(&args)).await?;
-    tracing::info!(session = %client.session_id(), "runtime connected");
 
+    // The terminal comes up first: with no configured API key the TUI blocks
+    // on a key-entry screen before any runtime is spawned.
     enable_raw_mode().map_err(|e| ClientError::Launch(format!("raw mode: {e}")))?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)
@@ -373,6 +378,32 @@ async fn run_tui(args: Args) -> Result<(), ClientError> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal =
         Terminal::new(backend).map_err(|e| ClientError::Launch(format!("terminal: {e}")))?;
+    let leave_terminal = || {
+        disable_raw_mode().ok();
+        let _ = crossterm::execute!(std::io::stdout(), LeaveAlternateScreen);
+    };
+
+    // The API key: from the environment when configured, otherwise the
+    // mandatory key-entry screen (used for this run only).
+    let extra_env: Vec<(String, String)> = match api_key_from_env() {
+        Some(key) => vec![("DEEPSEEK_API_KEY".into(), key)],
+        None => match prompt_api_key(&mut terminal) {
+            Ok(key) => vec![("DEEPSEEK_API_KEY".into(), key)],
+            Err(e) => {
+                leave_terminal();
+                return Err(e);
+            }
+        },
+    };
+
+    let mut client = match HarnessClient::spawn(spec, &extra_env, init_options(&args)).await {
+        Ok(client) => client,
+        Err(e) => {
+            leave_terminal();
+            return Err(e);
+        }
+    };
+    tracing::info!(session = %client.session_id(), "runtime connected");
 
     // Terminal events arrive on a dedicated thread; the loop never blocks on
     // input while protocol events stream. Mouse capture enables wheel
@@ -899,6 +930,49 @@ fn answer_pending_approval(app: &mut App, allow: bool) {
             Err(e) => {
                 app.set_message(format!("approval answer failed: {e}"));
             }
+        }
+    }
+}
+
+/// The configured DeepSeek API key, if any (trimmed, non-empty).
+fn api_key_from_env() -> Option<String> {
+    std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+}
+
+/// Blocks on the full-screen key-entry prompt until Enter confirms (the
+/// entered key is never echoed) or Esc quits. Runs before the runtime
+/// spawn, so a plain blocking read is fine here.
+fn prompt_api_key(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+) -> Result<String, ClientError> {
+    let mut view = dsh_tui::KeyPromptView::default();
+    let theme = dsh_tui::ThemeCtx {
+        mode: dsh_tui::theme::mode_from_background(),
+        no_color: dsh_tui::theme::no_color_from_env(),
+    };
+    loop {
+        terminal
+            .draw(|frame| view.render(frame.area(), frame.buffer_mut(), &theme))
+            .map_err(|e| ClientError::Launch(format!("key prompt draw: {e}")))?;
+        match crossterm::event::read() {
+            Ok(crossterm::event::Event::Key(key))
+                if key.kind == crossterm::event::KeyEventKind::Press =>
+            {
+                match view.feed(key) {
+                    dsh_tui::KeyPromptAction::None => {}
+                    dsh_tui::KeyPromptAction::Confirm => return Ok(view.take()),
+                    dsh_tui::KeyPromptAction::Cancel => {
+                        return Err(ClientError::Launch(
+                            "no API key provided — DEEPSEEK_API_KEY is required".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return Err(ClientError::Launch(format!("key prompt read: {e}"))),
         }
     }
 }

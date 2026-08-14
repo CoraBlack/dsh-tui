@@ -45,19 +45,29 @@ pnpm run build:lib        # 产出 packages/examples/jsonrpc-demo/lib/bin.js
 cd ../..
 cargo build --workspace
 
-# 3) 运行
-# 交互式 TUI（需要 DEEPSEEK_API_KEY 或 mock 环境）：
+# 3) 链接 dsh 插件注册表（首次运行自动执行，也可手动）：
+node scripts/link-dsh-plugins.mjs
+
+# 4) 运行
+# 交互式 TUI（未设置 DEEPSEEK_API_KEY 时启动会强制进入密钥输入界面，密钥仅本次运行有效）：
 cargo run -p dsh-tui-bin -- --cwd <工作目录> --config configs/tui.cordis.yml
-# 一次性 headless（打印最终文本）：
+# 一次性 headless（打印最终文本；必须已设置 DEEPSEEK_API_KEY）：
 cargo run -p dsh-tui-bin --headless -- --cwd <工作目录> --config configs/tui.cordis.yml "你的提示词"
 
-# 4) release 构建
+# 5) release 构建
 cargo build --release -p dsh-tui-bin
 ```
 
+> 插件组合：`configs/tui.cordis.yml` 复用 dsh 的插件列表（与
+> `examples/jsonrpc-agent/cordis.yml` 同一批 `@deepseek-ai/*` bare 名），
+> 并将 wrapper 的 `dsh-tui-bridge` 注册进 `configs/plugins.json` 注册表；
+> `scripts/link-dsh-plugins.mjs` 把注册表物化为 `configs/node_modules`
+> 的 junction/符号链接（bare 名从配置目录解析）。TUI 与集成测试在缺链时
+> 自动执行链接步骤；不修改 vender 源码。
+
 TUI 键位：`Enter` 发送（空输入且有工具卡片时展开最近卡片）/ `Alt+Enter` 换行 / `↑↓` 输入历史 / `^U ^D` 滚动 / `End` 回到底部 / `^C` 第一次取消运行中 turn、第二次退出 / `Tab` 展开/折叠 reasoning / `Ctrl+R` 会话列表（`j/k` 移动、`Enter` 恢复、`n` 新建、`Esc` 关闭）/ 审批面板 `y` 允许 `n` 拒绝 `Esc` 忽略 / 问题面板 `j/k` 移动、`空格` 多选切换、`Enter` 提交。鼠标滚轮滚动对话。
 
-环境变量：`DSH_THEME=light|dark`（默认 dark）、`NO_COLOR=1`（禁用颜色）、`DSH_SESSION_ROOT`（会话持久化目录，默认 `./.sessions`）、`DSH_CWD`（bash/fs 工作目录）、`DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`。
+环境变量：`DSH_THEME=light|dark`（默认 dark）、`NO_COLOR=1`（禁用颜色）、`DSH_SESSION_ROOT`（会话持久化目录，默认 `./.sessions`）、`DSH_CWD`（bash/fs 工作目录）、`DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`。未设置 `DEEPSEEK_API_KEY` 时 TUI 启动会强制进入密钥输入界面（掩码显示，`Enter` 确认、`Esc` 退出，密钥仅注入本次运行的 runtime）。
 
 ### 本机沙箱注意事项
 
